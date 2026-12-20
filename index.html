@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>YouTube Downloader</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #0f0f0f; color: #f1f1f1;
+      display: flex; justify-content: center; padding: 2rem;
+    }
+    .container { width: 100%; max-width: 720px; }
+    h1 { font-size: 1.6rem; margin-bottom: 1rem; }
+    input[type="text"] {
+      width: 100%; padding: 0.8rem; border-radius: 8px;
+      border: 1px solid #333; background: #1a1a1a; color: #f1f1f1;
+      font-size: 1rem;
+    }
+    button {
+      margin-top: 0.8rem; padding: 0.8rem 1.4rem; border: none;
+      border-radius: 8px; background: #ff0000; color: white;
+      font-weight: 600; cursor: pointer; font-size: 1rem;
+    }
+    button:hover { background: #cc0000; }
+    button:disabled { background: #555; cursor: not-allowed; }
+    .card {
+      margin-top: 1.5rem; background: #1a1a1a; border-radius: 12px;
+      padding: 1rem; display: flex; gap: 1rem; align-items: flex-start;
+    }
+    .card img { width: 160px; border-radius: 8px; }
+    .card .info { flex: 1; }
+    .card h2 { font-size: 1.1rem; margin-bottom: 0.4rem; }
+    .card p { color: #aaa; font-size: 0.9rem; margin-bottom: 0.5rem; }
+    .quality {
+      display: block; width: 100%; text-align: left;
+      background: #2a2a2a; color: #f1f1f1; margin-top: 0.4rem;
+      padding: 0.6rem; border-radius: 6px; font-size: 0.9rem;
+    }
+    .quality:hover { background: #3a3a3a; }
+    .error { color: #ff6b6b; margin-top: 1rem; }
+    .status { color: #4ade80; margin-top: 1rem; }
+    .spinner {
+      display: inline-block; width: 16px; height: 16px;
+      border: 2px solid #fff; border-top-color: transparent;
+      border-radius: 50%; animation: spin 0.8s linear infinite;
+      vertical-align: middle; margin-right: 6px;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>YouTube Downloader</h1>
+    <input type="text" id="url" placeholder="Paste a YouTube video or playlist URL" />
+    <button id="fetchBtn">Fetch Info</button>
+    <div id="result"></div>
+  </div>
+
+  <script>
+    const urlInput = document.getElementById("url");
+    const fetchBtn = document.getElementById("fetchBtn");
+    const result = document.getElementById("result");
+
+    fetchBtn.addEventListener("click", async () => {
+      const url = urlInput.value.trim();
+      if (!url) return;
+      result.innerHTML = "";
+      fetchBtn.disabled = true;
+      fetchBtn.innerHTML = '<span class="spinner"></span>Loading…';
+
+      try {
+        const isPlaylist = url.includes("list=");
+        const endpoint = isPlaylist ? "/api/playlist" : "/api/info";
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Request failed");
+        isPlaylist ? renderPlaylist(data) : renderVideo(data);
+      } catch (err) {
+        result.innerHTML = `<p class="error">${err.message}</p>`;
+      } finally {
+        fetchBtn.disabled = false;
+        fetchBtn.textContent = "Fetch Info";
+      }
+    });
+
+    function renderVideo(data) {
+      const card = document.createElement("div");
+      card.className = "card";
+      card.innerHTML = `
+        <img src="${data.thumbnail}" alt="thumbnail" />
+        <div class="info">
+          <h2>${data.title}</h2>
+          <p>${data.author}</p>
+          <div id="qualities"></div>
+        </div>
+      `;
+      result.appendChild(card);
+
+      const qDiv = card.querySelector("#qualities");
+      data.qualities.forEach(q => {
+        const btn = document.createElement("button");
+        btn.className = "quality";
+        btn.textContent = `${q.label} — ${q.size}`;
+        btn.addEventListener("click", () => downloadVideo(urlInput.value.trim(), q.itag, btn));
+        qDiv.appendChild(btn);
+      });
+    }
+
+    function renderPlaylist(data) {
+      const wrap = document.createElement("div");
+      wrap.innerHTML = `<h2 style="margin-top:1.5rem;font-size:1.2rem">${data.title}</h2>`;
+      result.appendChild(wrap);
+      data.videos.forEach((v, i) => {
+        const card = document.createElement("div");
+        card.className = "card";
+        card.innerHTML = `
+          <img src="${v.thumbnail}" alt="thumbnail" />
+          <div class="info">
+            <h2>${i + 1}. ${v.title}</h2>
+            <p>${v.author} — ${v.size}</p>
+            <button class="quality" data-url="${v.url}">Download highest</button>
+          </div>
+        `;
+        card.querySelector("button").addEventListener("click", async (e) => {
+          const btn = e.target;
+          btn.disabled = true;
+          btn.textContent = "Fetching…";
+          try {
+            const infoRes = await fetch("/api/info", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ url: v.url })
+            });
+            const info = await infoRes.json();
+            const videoQ = info.qualities.find(q => q.type === "video");
+            if (!videoQ) throw new Error("No video stream");
+            await downloadVideo(v.url, videoQ.itag, btn);
+          } catch (err) {
+            btn.textContent = err.message;
+          }
+        });
+        result.appendChild(card);
+      });
+    }
+
+    async function downloadVideo(url, itag, btn) {
+      const original = btn.textContent;
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner"></span>Downloading…';
+      try {
+        const res = await fetch("/api/download", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url, itag })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Download failed");
+        window.location.href = `/api/file/${encodeURIComponent(data.file)}`;
+        btn.textContent = "Done!";
+      } catch (err) {
+        btn.textContent = "Failed: " + err.message;
+      } finally {
+        setTimeout(() => { btn.disabled = false; btn.textContent = original; }, 4000);
+      }
+    }
+  </script>
+</body>
+</html>
