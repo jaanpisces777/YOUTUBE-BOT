@@ -1,11 +1,2 @@
-
-# Core
-pytube>=15.0.0
-
-# Recommended fallback (drop-in replacement, actively maintained)
 pytubefix>=8.0.0
-
-# Most robust alternative
 yt-dlp>=2024.1.1
-
-  pip==26.3.1
