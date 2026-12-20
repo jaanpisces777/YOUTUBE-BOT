@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>YouTube Downloader</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0f0f0f;
+      color: #f1f1f1;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .card {
+      background: #1c1c1c;
+      border: 1px solid #2a2a2a;
+      border-radius: 12px;
+      padding: 32px;
+      width: 100%;
+      max-width: 520px;
+      box-shadow: 0 8px 32px rgba(0,0,0,0.4);
+    }
+    h1 {
+      font-size: 22px;
+      margin-bottom: 8px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    p.sub {
+      color: #888;
+      font-size: 14px;
+      margin-bottom: 24px;
+    }
+    input, select {
+      width: 100%;
+      padding: 12px 14px;
+      background: #0f0f0f;
+      border: 1px solid #333;
+      border-radius: 8px;
+      color: #f1f1f1;
+      font-size: 14px;
+      margin-bottom: 12px;
+      outline: none;
+      transition: border-color .15s;
+    }
+    input:focus, select:focus { border-color: #ff0033; }
+    button {
+      width: 100%;
+      padding: 12px;
+      background: #ff0033;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background .15s;
+    }
+    button:hover:not(:disabled) { background: #cc0029; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    .status {
+      margin-top: 16px;
+      padding: 12px;
+      border-radius: 8px;
+      font-size: 14px;
+      display: none;
+    }
+    .status.show { display: block; }
+    .status.info { background: #1a2a3a; color: #7cc4ff; }
+    .status.error { background: #3a1a1a; color: #ff8c8c; }
+    .status.success { background: #1a3a1a; color: #8cff8c; }
+    .spinner {
+      display: inline-block;
+      width: 14px; height: 14px;
+      border: 2px solid #fff3;
+      border-top-color: #fff;
+      border-radius: 50%;
+      animation: spin .8s linear infinite;
+      margin-right: 8px;
+      vertical-align: middle;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>🎬 YouTube Downloader</h1>
+    <p class="sub">Paste a YouTube URL, pick a format, hit download.</p>
+
+    <input id="url" type="url" placeholder="https://youtube.com/watch?v=..." />
+
+    <select id="format">
+      <option value="video">📹 Video (best quality)</option>
+      <option value="audio">🎵 Audio only (MP3)</option>
+    </select>
+
+    <button id="btn">Download</button>
+
+    <div id="status" class="status"></div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const urlEl = $('url');
+    const fmtEl = $('format');
+    const btnEl = $('btn');
+    const statusEl = $('status');
+
+    function setStatus(msg, type = 'info', spinner = false) {
+      statusEl.className = 'status show ' + type;
+      statusEl.innerHTML = (spinner ? '<span class="spinner"></span>' : '') + msg;
+    }
+
+    btnEl.addEventListener('click', async () => {
+      const url = urlEl.value.trim();
+      const format = fmtEl.value;
+
+      if (!url) {
+        setStatus('Please paste a YouTube URL.', 'error');
+        return;
+      }
+
+      btnEl.disabled = true;
+      setStatus('Downloading... this may take a moment.', 'info', true);
+
+      try {
+        const res = await fetch('/download', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url, format })
+        });
+
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ message: 'Download failed' }));
+          throw new Error(err.message || 'Download failed');
+        }
+
+        // Trigger browser download
+        const blob = await res.blob();
+        const cd = res.headers.get('Content-Disposition') || '';
+        const match = cd.match(/filename="?([^"]+)"?/);
+        const filename = match ? match[1] : 'video.mp4';
+
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(a.href);
+
+        setStatus('✅ Done: ' + filename, 'success');
+      } catch (e) {
+        setStatus('❌ ' + e.message, 'error');
+      } finally {
+        btnEl.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
