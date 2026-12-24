@@ -22,22 +22,12 @@
       border-radius: 12px;
       padding: 32px;
       width: 100%;
-      max-width: 600px;
+      max-width: 640px;
       box-shadow: 0 8px 32px rgba(0,0,0,0.4);
     }
-    h1 {
-      font-size: 22px;
-      margin-bottom: 8px;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    p.sub {
-      color: #888;
-      font-size: 14px;
-      margin-bottom: 24px;
-    }
-    input, select {
+    h1 { font-size: 22px; margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
+    p.sub { color: #888; font-size: 14px; margin-bottom: 24px; }
+    input[type=url], select {
       width: 100%;
       padding: 12px 14px;
       background: #0f0f0f;
@@ -49,7 +39,7 @@
       outline: none;
       transition: border-color .15s;
     }
-    input:focus, select:focus { border-color: #ff0033; }
+    input[type=url]:focus, select:focus { border-color: #ff0033; }
     button {
       width: 100%;
       padding: 12px;
@@ -64,6 +54,29 @@
     }
     button:hover:not(:disabled) { background: #cc0029; }
     button:disabled { opacity: .5; cursor: not-allowed; }
+    button.secondary { background: #333; }
+    button.secondary:hover:not(:disabled) { background: #444; }
+    label.field-label {
+      display: block;
+      font-size: 12px;
+      color: #888;
+      margin-bottom: 4px;
+      margin-top: 8px;
+    }
+    .cookies-help {
+      font-size: 12px;
+      color: #666;
+      margin-top: 4px;
+      margin-bottom: 12px;
+      line-height: 1.5;
+    }
+    .cookies-help code {
+      background: #0f0f0f;
+      padding: 1px 5px;
+      border-radius: 3px;
+      color: #bbb;
+      font-size: 11px;
+    }
 
     .progress-wrap { margin-top: 16px; display: none; }
     .progress-wrap.show { display: block; }
@@ -164,6 +177,8 @@
       vertical-align: middle;
     }
     @keyframes spin { to { transform: rotate(360deg); } }
+    .row { display: flex; gap: 8px; }
+    .row > * { flex: 1; }
   </style>
 </head>
 <body>
@@ -178,7 +193,20 @@
       <option value="audio">🎵 Audio only</option>
     </select>
 
-    <button id="btn">Download</button>
+    <label class="field-label" for="cookiesFile">cookies.txt (optional — needed for SABR/PO-token videos)</label>
+    <input id="cookiesFile" type="file" accept=".txt" />
+    <div class="cookies-help">
+      Export YouTube cookies with a browser extension like
+      <code>Get cookies.txt LOCALLY</code>, then upload here. Alternatively,
+      open the URL in a new tab, press Play for ~5 seconds, then return and
+      click "Play 5s &amp; retry" — the app will reuse that session's
+      visitor data.
+    </div>
+
+    <div class="row">
+      <button id="btn">Download</button>
+      <button id="btnWarm" class="secondary" title="Opens YouTube in a new tab so you can play the video for 5 seconds, then returns here.">Play 5s &amp; retry</button>
+    </div>
 
     <div id="progressWrap" class="progress-wrap">
       <div class="progress-track">
@@ -205,7 +233,9 @@
     const $ = (id) => document.getElementById(id);
     const urlEl = $('url');
     const fmtEl = $('format');
+    const cookiesFileEl = $('cookiesFile');
     const btnEl = $('btn');
+    const btnWarm = $('btnWarm');
     const statusEl = $('status');
     const progressWrap = $('progressWrap');
     const progressFill = $('progressFill');
@@ -222,7 +252,6 @@
         '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
       }[c]));
     }
-
     function log(msg, cls = 'step') {
       logWrap.classList.add('show');
       const line = document.createElement('div');
@@ -231,17 +260,14 @@
       logEl.appendChild(line);
       logEl.scrollTop = logEl.scrollHeight;
     }
-
     function setStatus(msg, type = 'info', spinner = false) {
       statusEl.className = 'status show ' + type;
       statusEl.innerHTML = (spinner ? '<span class="spinner"></span>' : '') + escapeHtml(msg);
     }
-
     function clearStatus() {
       statusEl.className = 'status';
       statusEl.innerHTML = '';
     }
-
     function showProgress(label = 'Preparing…') {
       progressWrap.classList.add('show');
       progressLabel.textContent = label;
@@ -275,7 +301,29 @@
 
     clearLogBtn.addEventListener('click', () => { logEl.innerHTML = ''; });
 
-    btnEl.addEventListener('click', async () => {
+    // Try to read a visitorData value that YouTube sets. This is best-effort:
+    // YouTube's real visitor_id cookie is HttpOnly, so document.cookie can't
+    // see it. If the user opened youtube.com in the same origin (not possible
+    // in a normal browser), we could read it. Otherwise we get nothing and
+    // fall back to cookies + user-agent only.
+    function readVisitorData() {
+      try {
+        const m = document.cookie.match(/(?:^|;\s*)VISITOR_INFO1_LIVE=([^;]+)/);
+        if (m) return decodeURIComponent(m[1]);
+      } catch (_) {}
+      return '';
+    }
+
+    async function readCookiesFile() {
+      const f = cookiesFileEl.files && cookiesFileEl.files[0];
+      if (!f) return '';
+      if (f.size > 256 * 1024) {
+        throw new Error('cookies.txt is too large (>256 KB)');
+      }
+      return await f.text();
+    }
+
+    async function doDownload() {
       const url = urlEl.value.trim();
       const format = fmtEl.value;
 
@@ -289,21 +337,57 @@
         return;
       }
 
+      let cookies = '';
+      try {
+        cookies = await readCookiesFile();
+        if (cookies) log(`Loaded cookies.txt (${cookies.length} bytes)`, 'info');
+      } catch (e) {
+        setStatus(e.message, 'error');
+        log(`Cookies file error: ${e.message}`, 'err');
+        return;
+      }
+
+      const visitorData = readVisitorData();
+      const userAgent = navigator.userAgent;
+
       log(`Starting download: format=${format}`, 'info');
       log(`URL: ${url}`, 'step');
+      log(`User-Agent: ${userAgent}`, 'step');
+      if (visitorData) log(`visitorData: ${visitorData.slice(0, 24)}…`, 'step');
+      else log('visitorData: (not available from this origin)', 'warn');
+      log(cookies ? `cookies: ${cookies.length} bytes supplied` : 'cookies: none', cookies ? 'ok' : 'warn');
 
       btnEl.disabled = true;
+      btnWarm.disabled = true;
       setStatus('Downloading…', 'info', true);
       showProgress('Contacting server…');
       setIndeterminate('Contacting server…');
 
       const t0 = performance.now();
       try {
-        const res = await fetch('/download', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url, format })
-        });
+        // Use multipart when cookies are present so a large cookies.txt isn't
+        // stuffed into a JSON body.
+        let res;
+        if (cookies) {
+          const fd = new FormData();
+          fd.append('url', url);
+          fd.append('format', format);
+          fd.append('user_agent', userAgent);
+          if (visitorData) fd.append('visitor_data', visitorData);
+          const blob = new Blob([cookies], { type: 'text/plain' });
+          fd.append('cookies', blob, 'cookies.txt');
+          res = await fetch('/download', { method: 'POST', body: fd });
+        } else {
+          res = await fetch('/download', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              url, format,
+              user_agent: userAgent,
+              visitor_data: visitorData,
+            }),
+          });
+        }
 
         log(`Server responded: HTTP ${res.status} ${res.statusText}`,
             res.ok ? 'ok' : 'err');
@@ -339,7 +423,6 @@
           triggerDownload(blob, filename);
           setProgress(100, 'Complete');
           progressBytes.textContent = fmtBytes(blob.size);
-          log(`Downloaded ${fmtBytes(blob.size)} (no streaming support)`, 'ok');
         } else {
           const reader = res.body.getReader();
           const chunks = [];
@@ -390,7 +473,24 @@
         progressBytes.textContent = '';
       } finally {
         btnEl.disabled = false;
+        btnWarm.disabled = false;
       }
+    }
+
+    btnEl.addEventListener('click', doDownload);
+
+    // "Play 5s & retry": open the video in a new tab so the user can play it
+    // for a few seconds (this primes YouTube's own session cookies in that
+    // tab). Then return here, optionally pick cookies.txt, and retry.
+    btnWarm.addEventListener('click', () => {
+      const url = urlEl.value.trim();
+      if (!url) {
+        setStatus('Paste a URL first.', 'error');
+        return;
+      }
+      log('Opening video in new tab. Play it for ~5 seconds, then return here and click Download.', 'info');
+      window.open(url, '_blank', 'noopener');
+      setStatus('Play the video for ~5s in the new tab, then click Download here.', 'info');
     });
 
     function triggerDownload(blob, filename) {
