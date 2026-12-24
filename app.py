@@ -25,6 +25,7 @@ app = Flask(__name__)
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    force=True,
 )
 log = logging.getLogger("ytdl")
 
@@ -46,9 +47,11 @@ _download_sem = threading.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 DOWNLOAD_TIMEOUT = int(os.environ.get("DOWNLOAD_TIMEOUT", "300"))
 MAX_DOWNLOAD_BYTES = int(os.environ.get("MAX_DOWNLOAD_BYTES", str(2 * 1024**3)))
 
-# Whether to mux adaptive video+audio with ffmpeg when no progressive
-# stream is available. Requires ffmpeg on PATH. Set to "0" to disable
-# (in which case adaptive downloads come back video-only).
+# Use YouTube PO token where supported (pytubefix >= 7.2). Required for
+# many videos since YouTube's 2024 bot-check rollout.
+USE_PO_TOKEN = os.environ.get("USE_PO_TOKEN", "1") != "0"
+
+# Mux adaptive (video-only) + audio with ffmpeg when no progressive stream.
 MUX_WITH_FFMPEG = os.environ.get("MUX_WITH_FFMPEG", "1") != "0"
 
 _YT_RE = re.compile(
@@ -66,8 +69,10 @@ _MIME_BY_EXT = {
 }
 
 
-def sanitize(name: str) -> str:
-    """Make a title safe for filenames."""
+def sanitize(name) -> str:
+    """Make a title safe for filenames. Tolerates None / non-str."""
+    if not isinstance(name, str):
+        return "video"
     keep = "-_.() "
     cleaned = "".join(c for c in name if c.isalnum() or c in keep).strip()
     return cleaned[:120] or "video"
@@ -75,6 +80,31 @@ def sanitize(name: str) -> str:
 
 def _has_ffmpeg() -> bool:
     return shutil.which("ffmpeg") is not None
+
+
+def _make_youtube(url: str):
+    """Construct a YouTube object, enabling PO token when supported."""
+    if YouTube is None:
+        raise RuntimeError("Neither pytubefix nor pytube is installed")
+
+    attempts = []
+    if USE_PO_TOKEN:
+        attempts.append({"use_po_token": True})
+    attempts.append({})
+
+    last_err = None
+    for kwargs in attempts:
+        try:
+            return YouTube(url, **kwargs)
+        except TypeError as e:
+            # Older pytube/pytubefix doesn't accept the kwarg.
+            last_err = e
+            continue
+        except Exception as e:
+            last_err = e
+            raise
+    # All attempts failed with TypeError (only possible if kwargs empty also failed)
+    raise last_err or RuntimeError("Could not construct YouTube object")
 
 
 def _pick_audio_stream(yt):
@@ -89,7 +119,6 @@ def _pick_audio_stream(yt):
 
 def _pick_video_stream(yt):
     """Return (stream, is_progressive)."""
-    # 1) Progressive (video+audio in one file) — preferred, no muxing needed.
     stream = (
         yt.streams.filter(progressive=True, file_extension="mp4")
         .order_by("resolution").desc().first()
@@ -97,7 +126,6 @@ def _pick_video_stream(yt):
     if stream is not None:
         return stream, True
 
-    # 2) Adaptive (video-only) — highest resolution, needs muxing for audio.
     stream = (
         yt.streams.filter(adaptive=True, only_video=True)
         .order_by("resolution").desc().first()
@@ -105,13 +133,16 @@ def _pick_video_stream(yt):
     if stream is not None:
         return stream, False
 
-    # 3) Anything with video.
     stream = yt.streams.filter(only_video=True).order_by("resolution").desc().first()
     if stream is not None:
         return stream, False
 
-    available = [(s.itag, s.mime_type, s.resolution, s.type) for s in yt.streams]
-    log.warning("no video stream for %r; available=%s", yt.watch_url, available)
+    try:
+        available = [(s.itag, s.mime_type, s.resolution, s.type) for s in yt.streams]
+    except Exception:
+        available = "<error listing streams>"
+    log.warning("no video stream for %r; available=%s",
+                getattr(yt, "watch_url", "?"), available)
     return None, False
 
 
@@ -124,7 +155,6 @@ def _ext_for(stream, default: str) -> str:
 
 
 def _download_stream(stream, tmpdir: Path, filename: str, timeout: int) -> Path:
-    """Download one stream with a wall-clock timeout."""
     with ThreadPoolExecutor(max_workers=1) as pool:
         fut = pool.submit(stream.download, output_path=str(tmpdir), filename=filename)
         try:
@@ -138,7 +168,6 @@ def _download_stream(stream, tmpdir: Path, filename: str, timeout: int) -> Path:
 
 
 def _mux(video_path: Path, audio_path: Path, out_path: Path) -> None:
-    """Combine video-only + audio-only into one file with ffmpeg."""
     cmd = [
         "ffmpeg", "-y", "-loglevel", "error",
         "-i", str(video_path),
@@ -158,10 +187,7 @@ def _mux(video_path: Path, audio_path: Path, out_path: Path) -> None:
 
 def download_video(url: str, mode: str) -> Path:
     """Download to a temp file and return its path."""
-    if YouTube is None:
-        raise RuntimeError("Neither pytubefix nor pytube is installed")
-
-    yt = YouTube(url)
+    yt = _make_youtube(url)
     log.info("resolved %s -> %r", url, getattr(yt, "title", "<no title>"))
 
     tmpdir = Path(tempfile.mkdtemp(prefix="ytdl_"))
@@ -169,7 +195,10 @@ def download_video(url: str, mode: str) -> Path:
         if mode == "audio":
             stream = _pick_audio_stream(yt)
             if stream is None:
-                available = [(s.itag, s.mime_type, s.type) for s in yt.streams]
+                try:
+                    available = [(s.itag, s.mime_type, s.type) for s in yt.streams]
+                except Exception:
+                    available = "<error listing>"
                 log.warning("no audio stream; available=%s", available)
                 raise ValueError("No audio stream available")
 
@@ -202,7 +231,6 @@ def download_video(url: str, mode: str) -> Path:
         if progressive:
             return video_path
 
-        # Adaptive (video-only). Try to mux in audio.
         if not MUX_WITH_FFMPEG:
             log.warning("adaptive stream downloaded without audio (muxing disabled)")
             return video_path
@@ -221,15 +249,11 @@ def download_video(url: str, mode: str) -> Path:
         )
         muxed_path = tmpdir / f"{sanitize(yt.title)}.mp4"
         _mux(video_path, audio_path, muxed_path)
-        # Clean up intermediates; keep only the muxed file.
-        try:
-            video_path.unlink()
-        except OSError:
-            pass
-        try:
-            audio_path.unlink()
-        except OSError:
-            pass
+        for p in (video_path, audio_path):
+            try:
+                p.unlink()
+            except OSError:
+                pass
         return muxed_path
 
     except Exception:
@@ -267,9 +291,12 @@ def download():
         return jsonify({"message": str(e)}), 400
     except TimeoutError as e:
         return jsonify({"message": str(e)}), 504
-    except Exception:
+    except Exception as e:
         log.exception("download failed for %s", url)
-        return jsonify({"message": "Download failed"}), 500
+        # Surface the actual exception class + short message to the client
+        # so the browser log isn't just "Download failed".
+        detail = f"{type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''}".strip()
+        return jsonify({"message": detail or "Download failed"}), 500
     finally:
         _download_sem.release()
 
@@ -297,6 +324,7 @@ def health():
             "backend": BACKEND,
             "ffmpeg": _has_ffmpeg(),
             "mux_with_ffmpeg": MUX_WITH_FFMPEG,
+            "use_po_token": USE_PO_TOKEN,
             "max_concurrent_downloads": MAX_CONCURRENT_DOWNLOADS,
             "download_timeout": DOWNLOAD_TIMEOUT,
         }
