@@ -5,8 +5,6 @@ from .config import PROBE_CLIENTS, YTDLP
 
 
 def probe_client(url: str, client: str, cookies_file=None) -> dict:
-    """Run yt-dlp -F with a single client and report whether it returned
-    usable formats."""
     cmd = [
         YTDLP, "--no-playlist", "--no-color",
         "--skip-download", "-F",
@@ -23,28 +21,37 @@ def probe_client(url: str, client: str, cookies_file=None) -> dict:
 
     stdout = p.stdout or ""
     stderr = p.stderr or ""
-    usable = p.returncode == 0 and bool(
-        re.search(r"^\d+\s+(mp4|webm|m4a)", stdout, re.M)
-    )
-    reason = "ok"
-    if "SABR-only" in stderr:
-        reason = "SABR-only"
-    elif "DRM" in stderr:
-        reason = "DRM"
-    elif "PO Token" in stderr:
-        reason = "PO Token required"
-    elif "n challenge" in stderr:
-        reason = "n-sig failed (no JS runtime)"
-    elif p.returncode != 0:
-        reason = (stderr.strip().splitlines() or [f"exit {p.returncode}"])[-1][:200]
+    low = stderr.lower()
 
     formats = sum(1 for line in stdout.splitlines() if re.match(r"^\d+\s+", line))
+
+    usable = False
+    reason = "ok"
+
+    if "sabr" in low:
+        reason = "SABR-only"
+    elif "drm" in low:
+        reason = "DRM"
+    elif "po token" in low:
+        reason = "PO Token required (will 403)"
+    elif "n challenge" in low or "n-sig" in low:
+        reason = "n-sig failed (no JS runtime)"
+    elif "requested format is not available" in low:
+        reason = "format not available"
+    elif formats > 0 and p.returncode == 0:
+        usable = True
+        reason = "ok"
+    elif p.returncode != 0:
+        tail = stderr.strip().splitlines()
+        reason = tail[-1][:200] if tail else f"exit {p.returncode}"
+    elif formats == 0:
+        reason = "no formats returned"
+
     return {"client": client, "usable": usable, "formats": formats,
             "reason": reason}
 
 
 def diagnose(url: str, cookies_file=None) -> dict:
-    """Probe every client. Return per-client results and a summary."""
     results = [probe_client(url, c, cookies_file) for c in PROBE_CLIENTS]
     usable = [r["client"] for r in results if r["usable"]]
     return {
@@ -59,5 +66,4 @@ def diagnose(url: str, cookies_file=None) -> dict:
 
 
 def pick_working_clients(diagnose_result: dict) -> list:
-    """Return the usable clients in order, or [] if none work."""
     return list(diagnose_result["summary"]["usable_clients"])
