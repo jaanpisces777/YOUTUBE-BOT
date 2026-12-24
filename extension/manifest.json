@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "YouTube Cookies → YY",
+  "version": "1.0.0",
+  "description": "Sends youtube.com cookies to your local YY downloader server.",
+  "permissions": ["cookies", "activeTab", "scripting"],
+  "host_permissions": [
+    "https://*.youtube.com/*",
+    "https://*.google.com/*",
+    "http://localhost:8000/*",
+    "http://127.0.0.1:8000/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Send YouTube cookies to YY"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}
