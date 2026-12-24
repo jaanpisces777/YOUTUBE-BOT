@@ -5,10 +5,9 @@ import tempfile
 from pathlib import Path
 
 from .config import (
-    BACKEND, DOWNLOAD_CLIENTS, DOWNLOAD_TIMEOUT, MAX_DOWNLOAD_BYTES,
+    DOWNLOAD_CLIENTS, DOWNLOAD_TIMEOUT, MAX_DOWNLOAD_BYTES,
     MIME_BY_EXT, UA_OK_RE, YTDLP,
 )
-from . import cookies as cookies_mod
 
 
 def sanitize(name) -> str:
@@ -22,11 +21,14 @@ def sanitize(name) -> str:
 def _ytdlp_cmd(url, mode, tmpdir, client_list, cookies_file,
                user_agent="", visitor_data="") -> list:
     if mode == "audio":
-        fmt = "bestaudio[ext=m4a]/bestaudio/best"
+        fmt = "bestaudio/best"
     else:
+        # Accept: progressive mp4 with both codecs → adaptive with both →
+        # HLS (visionos serves m3u8) → anything.
         fmt = (
             "best[ext=mp4][vcodec!=none][acodec!=none]/"
             "best[vcodec!=none][acodec!=none]/"
+            "best[protocol^=m3u8]/"
             "best"
         )
     out_template = str(tmpdir / "%(title).120B [%(id)s].%(ext)s")
