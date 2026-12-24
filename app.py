@@ -51,9 +51,6 @@ DOWNLOAD_TIMEOUT = int(os.environ.get("DOWNLOAD_TIMEOUT", "300"))
 MAX_DOWNLOAD_BYTES = int(os.environ.get("MAX_DOWNLOAD_BYTES", str(2 * 1024**3)))
 MAX_COOKIE_BYTES = int(os.environ.get("MAX_COOKIE_BYTES", str(256 * 1024)))
 
-# Optional shared secret for POST /cookies. If unset, no auth required
-# (fine for localhost-only). Set it when the server is on your LAN and
-# reachable from other devices.
 COOKIE_API_TOKEN = os.environ.get("COOKIE_API_TOKEN", "")
 
 _YT_RE = re.compile(
@@ -72,12 +69,15 @@ _MIME_BY_EXT = {
 
 _UA_OK_RE = re.compile(r"^[\x20-\x7e]{20,512}$")
 
-# Cookie domains we'll accept in an uploaded cookies.txt. Anything else is
-# dropped; a file with no youtube/google cookies is rejected.
 _ALLOWED_COOKIE_DOMAINS = (
     "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
     "google.com", "accounts.google.com", "googleapis.com",
 )
+
+# Client order used for the default download path (proven to return usable
+# formats most often). The /diagnose endpoint probes each client separately.
+CLIENT_ORDER_DOWNLOAD = "web_safari,web,android,visionos"
+CLIENT_ORDER_PROBE = "web_safari,web,mweb,android,ios,tv,android_vr,visionos"
 
 
 def sanitize(name) -> str:
@@ -105,14 +105,10 @@ def _valid_ua(ua: str) -> bool:
 
 
 # --------------------------------------------------------------------------
-# Cookie helpers
+# Cookies
 # --------------------------------------------------------------------------
 
 def _parse_netscape_cookies(text: str):
-    """Parse Netscape cookies, return (header_lines, [cookie_lines]).
-
-    Raises ValueError if the file doesn't look like Netscape format or
-    doesn't contain any youtube/google cookies."""
     if not text:
         raise ValueError("empty cookies")
     if len(text.encode("utf-8")) > MAX_COOKIE_BYTES:
@@ -127,14 +123,10 @@ def _parse_netscape_cookies(text: str):
     data = [l for l in lines
             if l and not l.startswith("#") and l.count("\t") >= 6]
     if not data:
-        raise ValueError(
-            "no cookie rows found (expected tab-separated Netscape rows)"
-        )
-    if not header_ok and len(data) < 1:
-        raise ValueError("not Netscape format")
+        raise ValueError("no cookie rows found (expected tab-separated Netscape rows)")
 
-    allowed_lines = []
-    allowed_n = 0
+    allowed = []
+    n = 0
     for l in data:
         parts = l.split("\t")
         if len(parts) < 7:
@@ -142,16 +134,15 @@ def _parse_netscape_cookies(text: str):
         domain = parts[0].lstrip(".").lower()
         if any(domain == d or domain.endswith("." + d)
                for d in _ALLOWED_COOKIE_DOMAINS):
-            allowed_lines.append(l)
-            allowed_n += 1
-    if allowed_n == 0:
+            allowed.append(l)
+            n += 1
+    if n == 0:
         raise ValueError("no youtube/google cookies found in file")
-    return header_ok, allowed_lines
+    return header_ok, allowed
 
 
 def _write_cookies_file(text: str, dest: Path) -> int:
-    """Validate + atomically write cookies. Returns number of kept rows."""
-    _header_ok, rows = _parse_netscape_cookies(text)
+    _h, rows = _parse_netscape_cookies(text)
     out = (
         "# Netscape HTTP Cookie File\n"
         "# Written by yt-dlp downloader\n"
@@ -168,8 +159,31 @@ def _write_cookies_file(text: str, dest: Path) -> int:
     return len(rows)
 
 
+def _inspect_local_cookies() -> dict:
+    """Return a dict describing the local cookies.txt if present."""
+    p = Path(__file__).parent / "cookies.txt"
+    if not p.exists():
+        return {"exists": False, "rows": 0,
+                "has_sid": False, "has_sapisid": False, "has_login_info": False}
+    try:
+        text = p.read_text(encoding="utf-8")
+        _h, rows = _parse_netscape_cookies(text)
+    except Exception as e:
+        return {"exists": True, "rows": 0, "error": str(e),
+                "has_sid": False, "has_sapisid": False, "has_login_info": False}
+
+    joined = "\n".join(rows)
+    return {
+        "exists": True,
+        "rows": len(rows),
+        "has_sid": bool(re.search(r"\tSID\t", joined)),
+        "has_sapisid": bool(re.search(r"\tSAPISID\t", joined)),
+        "has_login_info": bool(re.search(r"\tLOGIN_INFO\t", joined)),
+    }
+
+
 # --------------------------------------------------------------------------
-# yt-dlp path
+# yt-dlp download
 # --------------------------------------------------------------------------
 
 def _ytdlp_download(
@@ -190,7 +204,6 @@ def _ytdlp_download(
         )
 
     out_template = str(tmpdir / "%(title).120B [%(id)s].%(ext)s")
-    client_list = "web_safari,web,android,visionos"
 
     cmd = [
         YTDLP,
@@ -205,44 +218,35 @@ def _ytdlp_download(
         "--restrict-filenames",
         "--no-part",
         "--extractor-args",
-        f"youtube:player_client={client_list}",
+        f"youtube:player_client={CLIENT_ORDER_DOWNLOAD}",
         url,
     ]
 
     if _valid_ua(user_agent):
         cmd += ["--user-agent", user_agent]
-        log.info("yt-dlp: using client User-Agent")
 
     if visitor_data and re.match(r"^[A-Za-z0-9_\-%.=]{10,512}$", visitor_data):
         cmd += ["--extractor-args",
                 f"youtube:visitor_data={visitor_data}"]
-        log.info("yt-dlp: using client visitorData")
 
-    # Prefer client-supplied cookies, else the server-side cookies.txt.
-    wrote_temp = False
-    cookie_path_for_cleanup = None
     if cookies_content:
         try:
-            cookie_path_for_cleanup = tmpdir / "cookies.txt"
-            n = _write_cookies_file(cookies_content, cookie_path_for_cleanup)
-            cmd += ["--cookies", str(cookie_path_for_cleanup)]
-            wrote_temp = True
-            log.info("yt-dlp: using client-supplied cookies (%d rows)", n)
+            tmp_cookies = tmpdir / "cookies.txt"
+            n = _write_cookies_file(cookies_content, tmp_cookies)
+            cmd += ["--cookies", str(tmp_cookies)]
+            log.info("yt-dlp: using client cookies (%d rows)", n)
         except ValueError as e:
             log.warning("client cookies rejected: %s", e)
     else:
-        local_cookies = Path(__file__).parent / "cookies.txt"
-        if local_cookies.exists():
-            cmd += ["--cookies", str(local_cookies)]
+        local = Path(__file__).parent / "cookies.txt"
+        if local.exists():
+            cmd += ["--cookies", str(local)]
             log.info("yt-dlp: using local cookies.txt")
 
     log.info("yt-dlp: %s", " ".join(cmd))
     try:
         proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=DOWNLOAD_TIMEOUT,
+            cmd, capture_output=True, text=True, timeout=DOWNLOAD_TIMEOUT,
         )
     except subprocess.TimeoutExpired:
         raise TimeoutError(f"yt-dlp timed out after {DOWNLOAD_TIMEOUT}s")
@@ -258,13 +262,14 @@ def _ytdlp_download(
         msg = tail[-1] if tail else f"yt-dlp exited {proc.returncode}"
         if "SABR-only" in stderr_text:
             msg = ("YouTube is serving SABR-only streams to this session. "
-                   "Add cookies, or use the extension to refresh them.")
+                   "Use /diagnose to see which clients still work, or "
+                   "refresh cookies with the extension.")
         elif "n challenge solving failed" in stderr_text:
             msg = ("yt-dlp needs a JavaScript runtime for the n-sig challenge. "
                    "Install node (or quickjs) on the server and restart.")
         elif "GVS PO Token" in stderr_text:
             msg = ("YouTube requires a PO token for this client. "
-                   "Use the extension to send fresh cookies.")
+                   "Refresh cookies with the extension.")
         elif "DRM protected" in stderr_text:
             msg = "YouTube is serving DRM-protected formats to this client."
         raise RuntimeError(f"yt-dlp failed: {msg[:300]}")
@@ -288,7 +293,7 @@ def _ytdlp_download(
 # pytubefix fallback
 # --------------------------------------------------------------------------
 
-CLIENT_ORDER = [
+CLIENT_ORDER_FALLBACK = [
     c.strip()
     for c in os.environ.get("YT_CLIENTS", "ANDROID_VR,IOS,ANDROID,WEB").split(",")
     if c.strip()
@@ -299,7 +304,7 @@ def _make_youtube(url: str):
     if YouTube is None:
         raise RuntimeError("Neither yt-dlp nor pytubefix is available")
     last_err = None
-    for client in CLIENT_ORDER:
+    for client in CLIENT_ORDER_FALLBACK:
         try:
             yt = YouTube(url, client=client)
             _ = yt.title
@@ -350,10 +355,6 @@ def _pytubefix_download(url: str, mode: str, tmpdir: Path) -> Path:
     return path
 
 
-# --------------------------------------------------------------------------
-# Unified download
-# --------------------------------------------------------------------------
-
 def download_video(
     url: str,
     mode: str,
@@ -377,23 +378,88 @@ def download_video(
 
 
 # --------------------------------------------------------------------------
-# Routes
+# Diagnose: probe each client separately
 # --------------------------------------------------------------------------
 
-@app.route("/")
-def index():
-    return send_from_directory(Path(__file__).parent, "index.html")
+def _probe_client(url: str, client: str, cookies_file) -> dict:
+    cmd = [
+        YTDLP, "--no-playlist", "--no-color",
+        "--skip-download", "--print", "formats_table",
+        "-F",
+        "--extractor-args", f"youtube:player_client={client}",
+    ]
+    if cookies_file:
+        cmd += ["--cookies", str(cookies_file)]
+    cmd.append(url)
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+    except subprocess.TimeoutExpired:
+        return {"client": client, "ok": False, "error": "timeout",
+                "formats": 0, "usable": False}
+
+    stdout = p.stdout or ""
+    stderr = p.stderr or ""
+    usable = p.returncode == 0 and bool(
+        re.search(r"^\d+\s+(mp4|webm|m4a)", stdout, re.M)
+    )
+    reason = "ok"
+    if "SABR-only" in stderr:
+        reason = "SABR-only"
+    elif "DRM" in stderr:
+        reason = "DRM"
+    elif "PO Token" in stderr:
+        reason = "PO Token required"
+    elif "n challenge" in stderr:
+        reason = "n-sig failed (no JS runtime)"
+    elif p.returncode != 0:
+        reason = (stderr.strip().splitlines() or [f"exit {p.returncode}"])[-1][:200]
+
+    formats = 0
+    for line in stdout.splitlines():
+        if re.match(r"^\d+\s+", line):
+            formats += 1
+
+    return {
+        "client": client,
+        "ok": usable,
+        "formats": formats,
+        "usable": usable,
+        "reason": reason,
+    }
 
 
-@app.route("/sw.js")
-def sw():
-    return "", 204
+@app.route("/diagnose", methods=["POST"])
+def diagnose():
+    data = request.get_json(silent=True) or {}
+    url = (data.get("url") or "").strip()
+    if not url:
+        return jsonify({"message": "Missing URL"}), 400
+    if not _YT_RE.match(url):
+        return jsonify({"message": "Invalid YouTube URL"}), 400
+    if not YTDLP:
+        return jsonify({"message": "yt-dlp not available"}), 500
+
+    local = Path(__file__).parent / "cookies.txt"
+    cookies_file = local if local.exists() else None
+
+    clients = [c.strip() for c in CLIENT_ORDER_PROBE.split(",") if c.strip()]
+    results = []
+    for client in clients:
+        results.append(_probe_client(url, client, cookies_file))
+
+    return jsonify({
+        "url": url,
+        "cookies_used": bool(cookies_file),
+        "results": results,
+        "summary": {
+            "usable_clients": [r["client"] for r in results if r["usable"]],
+            "all_failed": all(not r["usable"] for r in results),
+        },
+    })
 
 
 @app.route("/cookies", methods=["POST"])
 def receive_cookies():
-    """Receive a cookies.txt from the browser extension and persist it
-    as /srv/yy/cookies.txt for subsequent downloads."""
     if COOKIE_API_TOKEN:
         token = request.headers.get("X-Cookie-Token", "")
         if not hmac.compare_digest(token, COOKIE_API_TOKEN):
@@ -417,8 +483,10 @@ def receive_cookies():
     except ValueError as e:
         return jsonify({"message": str(e)}), 400
 
-    log.info("received cookies from extension: %d youtube/google rows", n)
-    return jsonify({"ok": True, "count": n, "path": str(dest)})
+    log.info("received cookies from extension: %d rows", n)
+    info = _inspect_local_cookies()
+    return jsonify({"ok": True, "count": n, "path": str(dest),
+                    "info": info})
 
 
 @app.route("/cookies/delete", methods=["POST"])
@@ -434,6 +502,16 @@ def delete_cookies():
     except OSError:
         pass
     return jsonify({"ok": True, "removed": existed})
+
+
+@app.route("/")
+def index():
+    return send_from_directory(Path(__file__).parent, "index.html")
+
+
+@app.route("/sw.js")
+def sw():
+    return "", 204
 
 
 @app.route("/download", methods=["POST"])
@@ -511,14 +589,7 @@ def download():
 
 @app.route("/health")
 def health():
-    cookies_file = Path(__file__).parent / "cookies.txt"
-    cookie_rows = 0
-    if cookies_file.exists():
-        try:
-            _, rows = _parse_netscape_cookies(cookies_file.read_text(encoding="utf-8"))
-            cookie_rows = len(rows)
-        except Exception:
-            cookie_rows = 0
+    info = _inspect_local_cookies()
     return jsonify(
         {
             "status": "ok",
@@ -527,8 +598,11 @@ def health():
             "pytubefix": PYTUBEFIX,
             "ffmpeg": _has_ffmpeg(),
             "js_runtime": _js_runtime() or False,
-            "local_cookies": cookies_file.exists(),
-            "cookie_rows": cookie_rows,
+            "local_cookies": info["exists"],
+            "cookie_rows": info.get("rows", 0),
+            "cookie_has_sid": info.get("has_sid", False),
+            "cookie_has_sapisid": info.get("has_sapisid", False),
+            "cookie_has_login_info": info.get("has_login_info", False),
             "cookie_api_token_required": bool(COOKIE_API_TOKEN),
             "max_concurrent_downloads": MAX_CONCURRENT_DOWNLOADS,
             "download_timeout": DOWNLOAD_TIMEOUT,
