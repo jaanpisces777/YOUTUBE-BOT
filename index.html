@@ -65,11 +65,7 @@
     button:hover:not(:disabled) { background: #cc0029; }
     button:disabled { opacity: .5; cursor: not-allowed; }
 
-    /* Progress bar */
-    .progress-wrap {
-      margin-top: 16px;
-      display: none;
-    }
+    .progress-wrap { margin-top: 16px; display: none; }
     .progress-wrap.show { display: block; }
     .progress-track {
       height: 8px;
@@ -102,7 +98,6 @@
       font-variant-numeric: tabular-nums;
     }
 
-    /* Log panel */
     .log-wrap {
       margin-top: 16px;
       background: #0a0a0a;
@@ -185,7 +180,6 @@
 
     <button id="btn">Download</button>
 
-    <!-- Progress bar -->
     <div id="progressWrap" class="progress-wrap">
       <div class="progress-track">
         <div id="progressFill" class="progress-fill"></div>
@@ -196,7 +190,6 @@
       </div>
     </div>
 
-    <!-- Log panel -->
     <div id="logWrap" class="log-wrap">
       <div class="log-header">
         <span>Activity log</span>
@@ -222,21 +215,21 @@
     const logEl = $('log');
     const clearLogBtn = $('clearLog');
 
-    const startedAt = () => new Date().toLocaleTimeString([], { hour12: false });
-
-    function log(msg, cls = 'step') {
-      logWrap.classList.add('show');
-      const line = document.createElement('div');
-      line.className = 'log-line ' + cls;
-      line.innerHTML = `<span class="ts">${startedAt()}</span>${escapeHtml(msg)}`;
-      logEl.appendChild(line);
-      logEl.scrollTop = logEl.scrollHeight;
-    }
+    const ts = () => new Date().toLocaleTimeString([], { hour12: false });
 
     function escapeHtml(s) {
       return String(s).replace(/[&<>"']/g, c => ({
         '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
       }[c]));
+    }
+
+    function log(msg, cls = 'step') {
+      logWrap.classList.add('show');
+      const line = document.createElement('div');
+      line.className = 'log-line ' + cls;
+      line.innerHTML = `<span class="ts">${ts()}</span>${escapeHtml(msg)}`;
+      logEl.appendChild(line);
+      logEl.scrollTop = logEl.scrollHeight;
     }
 
     function setStatus(msg, type = 'info', spinner = false) {
@@ -254,27 +247,24 @@
       progressLabel.textContent = label;
       progressBytes.textContent = '';
     }
-
     function hideProgress() {
       progressWrap.classList.remove('show');
       progressFill.classList.remove('indeterminate');
       progressFill.style.width = '0%';
+      progressFill.style.background = '';
       progressLabel.textContent = '';
       progressBytes.textContent = '';
     }
-
     function setProgress(pct, label) {
       progressFill.classList.remove('indeterminate');
       progressFill.style.width = Math.max(0, Math.min(100, pct)) + '%';
       if (label) progressLabel.textContent = label;
     }
-
     function setIndeterminate(label) {
       progressFill.classList.add('indeterminate');
       progressFill.style.width = '';
       if (label) progressLabel.textContent = label;
     }
-
     function fmtBytes(n) {
       if (!n && n !== 0) return '';
       const units = ['B','KB','MB','GB'];
@@ -283,15 +273,12 @@
       return `${n.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
     }
 
-    clearLogBtn.addEventListener('click', () => {
-      logEl.innerHTML = '';
-    });
+    clearLogBtn.addEventListener('click', () => { logEl.innerHTML = ''; });
 
     btnEl.addEventListener('click', async () => {
       const url = urlEl.value.trim();
       const format = fmtEl.value;
 
-      // Reset UI
       logEl.innerHTML = '';
       clearStatus();
       hideProgress();
@@ -318,39 +305,41 @@
           body: JSON.stringify({ url, format })
         });
 
-        log(`Server responded: HTTP ${res.status} ${res.statusText}`, res.ok ? 'ok' : 'err');
+        log(`Server responded: HTTP ${res.status} ${res.statusText}`,
+            res.ok ? 'ok' : 'err');
 
         if (!res.ok) {
-          let errMsg = 'Download failed';
+          let errMsg = `HTTP ${res.status}`;
+          const ct = res.headers.get('Content-Type') || '';
           try {
-            const err = await res.json();
-            errMsg = err.message || errMsg;
-          } catch (_) {
-            try { errMsg = await res.text() || errMsg; } catch (_) {}
-          }
+            if (ct.includes('application/json')) {
+              const err = await res.json();
+              errMsg = err.message || errMsg;
+            } else {
+              const txt = await res.text();
+              errMsg = (txt && txt.slice(0, 200)) || errMsg;
+            }
+          } catch (_) {}
           throw new Error(errMsg);
         }
 
-        // Parse Content-Disposition for filename + size header if present
         const cd = res.headers.get('Content-Disposition') || '';
         const fnMatch = cd.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
-        const filename = fnMatch ? decodeURIComponent(fnMatch[1]) : (format === 'audio' ? 'audio.m4a' : 'video.mp4');
+        const filename = fnMatch ? decodeURIComponent(fnMatch[1])
+                                 : (format === 'audio' ? 'audio.m4a' : 'video.mp4');
         const total = Number(res.headers.get('Content-Length')) || 0;
 
         log(`Filename: ${filename}`, 'step');
-        if (total) log(`Total size: ${fmtBytes(total)}`, 'step');
-        else log('Total size: unknown (streaming)', 'step');
+        log(`Total size: ${total ? fmtBytes(total) : 'unknown (streaming)'}`, 'step');
 
         setProgress(0, 'Downloading…');
 
-        // Stream the response body so we can show real progress.
         if (!res.body || !res.body.getReader) {
-          // Fallback for browsers without ReadableStream
           const blob = await res.blob();
           triggerDownload(blob, filename);
           setProgress(100, 'Complete');
           progressBytes.textContent = fmtBytes(blob.size);
-          log(`Downloaded ${fmtBytes(blob.size)} (no streaming support; blob)`, 'ok');
+          log(`Downloaded ${fmtBytes(blob.size)} (no streaming support)`, 'ok');
         } else {
           const reader = res.body.getReader();
           const chunks = [];
@@ -371,7 +360,6 @@
               progressBytes.textContent = fmtBytes(received);
             }
 
-            // Throttle log spam: one line per 500ms or per MB
             const now = performance.now();
             if (now - lastLog > 500) {
               log(`Received ${fmtBytes(received)}${total ? ' / ' + fmtBytes(total) : ''}`, 'step');
@@ -391,15 +379,15 @@
         setStatus(`✅ Done: ${filename}`, 'success');
         log(`Saved as ${filename}`, 'ok');
 
-        // Auto-hide progress bar after success
         setTimeout(hideProgress, 1500);
       } catch (e) {
         log(`ERROR: ${e.message}`, 'err');
         setStatus('❌ ' + e.message, 'error');
-        setIndeterminate('Failed');
+        progressFill.classList.remove('indeterminate');
         progressFill.style.width = '100%';
         progressFill.style.background = '#ff5c5c';
-        // leave progress visible so user can see it failed
+        progressLabel.textContent = 'Failed';
+        progressBytes.textContent = '';
       } finally {
         btnEl.disabled = false;
       }
@@ -412,11 +400,9 @@
       document.body.appendChild(a);
       a.click();
       a.remove();
-      // Revoke after a tick so download starts
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     }
 
-    // Enter key triggers download
     urlEl.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') btnEl.click();
     });
