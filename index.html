@@ -56,6 +56,7 @@
     button:disabled { opacity: .5; cursor: not-allowed; }
     button.secondary { background: #333; }
     button.secondary:hover:not(:disabled) { background: #444; }
+    button.small { padding: 8px; font-size: 13px; }
     label.field-label {
       display: block;
       font-size: 12px;
@@ -77,7 +78,6 @@
       color: #bbb;
       font-size: 11px;
     }
-
     .cookie-status {
       font-size: 12px;
       margin-bottom: 8px;
@@ -191,6 +191,21 @@
     @keyframes spin { to { transform: rotate(360deg); } }
     .row { display: flex; gap: 8px; }
     .row > * { flex: 1; }
+
+    .diag-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      margin-top: 12px;
+    }
+    .diag-table th, .diag-table td {
+      text-align: left;
+      padding: 6px 8px;
+      border-bottom: 1px solid #2a2a2a;
+    }
+    .diag-table th { color: #888; font-weight: 500; }
+    .diag-table .ok { color: #8cff8c; }
+    .diag-table .bad { color: #ff8c8c; }
   </style>
 </head>
 <body>
@@ -213,7 +228,7 @@
       Export YouTube cookies with a browser extension like
       <code>Get cookies.txt LOCALLY</code>, then upload here. If you have the
       YY cookie-sender extension installed, it will POST cookies to this server
-      automatically — just click its icon on any YouTube tab.
+      automatically — click its icon on any YouTube tab.
     </div>
 
     <div class="row">
@@ -221,7 +236,16 @@
       <button id="btnWarm" class="secondary" title="Opens YouTube in a new tab so you can play the video for 5 seconds, then returns here.">Play 5s &amp; retry</button>
     </div>
     <div class="row" style="margin-top:8px;">
-      <button id="btnDeleteCookies" class="secondary" title="Remove the server-side cookies.txt.">Delete server cookies</button>
+      <button id="btnDiagnose" class="secondary small" title="Probe each yt-dlp client to see which ones still return usable formats.">Diagnose clients</button>
+      <button id="btnDeleteCookies" class="secondary small">Delete server cookies</button>
+    </div>
+
+    <div id="diagWrap" class="log-wrap" style="display:none;">
+      <div class="log-header">
+        <span>Client diagnostics</span>
+        <button id="closeDiag" type="button">Close</button>
+      </div>
+      <div id="diagBody" style="padding: 12px;"></div>
     </div>
 
     <div id="progressWrap" class="progress-wrap">
@@ -253,6 +277,7 @@
     const cookieStatusEl = $('cookieStatus');
     const btnEl = $('btn');
     const btnWarm = $('btnWarm');
+    const btnDiagnose = $('btnDiagnose');
     const btnDeleteCookies = $('btnDeleteCookies');
     const statusEl = $('status');
     const progressWrap = $('progressWrap');
@@ -262,6 +287,9 @@
     const logWrap = $('logWrap');
     const logEl = $('log');
     const clearLogBtn = $('clearLog');
+    const diagWrap = $('diagWrap');
+    const diagBody = $('diagBody');
+    const closeDiag = $('closeDiag');
 
     const ts = () => new Date().toLocaleTimeString([], { hour12: false });
 
@@ -289,10 +317,6 @@
     function setCookieStatus(msg, type = 'ok') {
       cookieStatusEl.className = 'cookie-status show ' + type;
       cookieStatusEl.innerHTML = msg;
-    }
-    function clearCookieStatus() {
-      cookieStatusEl.className = 'cookie-status';
-      cookieStatusEl.innerHTML = '';
     }
     function showProgress(label = 'Preparing…') {
       progressWrap.classList.add('show');
@@ -326,6 +350,7 @@
     }
 
     clearLogBtn.addEventListener('click', () => { logEl.innerHTML = ''; });
+    closeDiag.addEventListener('click', () => { diagWrap.style.display = 'none'; });
 
     async function refreshHealth() {
       try {
@@ -333,11 +358,15 @@
         const h = await r.json();
         const bits = [];
         bits.push(h.local_cookies
-          ? `cookies: ${h.cookie_rows} rows ✓`
+          ? `cookies: ${h.cookie_rows} rows` +
+            (h.cookie_has_sid ? ' · SID✓' : ' · SID✗') +
+            (h.cookie_has_sapisid ? ' · SAPISID✓' : ' · SAPISID✗') +
+            (h.cookie_has_login_info ? ' · LOGIN✓' : ' · LOGIN✗')
           : 'cookies: none');
         bits.push(h.js_runtime ? `JS: ${h.js_runtime.split('/').pop()}` : 'JS: none');
         bits.push(h.ffmpeg ? 'ffmpeg: ✓' : 'ffmpeg: none');
-        setCookieStatus(bits.join(' · '), h.local_cookies ? 'ok' : 'warn');
+        const ok = h.local_cookies && h.cookie_has_sid && h.cookie_has_login_info;
+        setCookieStatus(bits.join(' · '), ok ? 'ok' : 'warn');
       } catch (_) {}
     }
 
@@ -399,6 +428,7 @@
 
       btnEl.disabled = true;
       btnWarm.disabled = true;
+      btnDiagnose.disabled = true;
       setStatus('Downloading…', 'info', true);
       showProgress('Contacting server…');
       setIndeterminate('Contacting server…');
@@ -512,6 +542,7 @@
       } finally {
         btnEl.disabled = false;
         btnWarm.disabled = false;
+        btnDiagnose.disabled = false;
       }
     }
 
@@ -526,6 +557,48 @@
       log('Opening video in new tab. Play for ~5s, then return and click Download.', 'info');
       window.open(url, '_blank', 'noopener');
       setStatus('Play the video for ~5s in the new tab, then click Download here.', 'info');
+    });
+
+    btnDiagnose.addEventListener('click', async () => {
+      const url = urlEl.value.trim();
+      if (!url) {
+        setStatus('Paste a URL first.', 'error');
+        return;
+      }
+      diagWrap.style.display = 'block';
+      diagBody.innerHTML = '<em>Probing clients…</em>';
+      btnDiagnose.disabled = true;
+      try {
+        const r = await fetch('/diagnose', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url }),
+        });
+        const j = await r.json();
+        if (!r.ok) {
+          diagBody.innerHTML = `<span class="bad">${escapeHtml(j.message || 'error')}</span>`;
+        } else {
+          const rows = j.results.map(x =>
+            `<tr><td>${escapeHtml(x.client)}</td>` +
+            `<td class="${x.usable ? 'ok' : 'bad'}">${x.usable ? '✓ usable' : '✗ failed'}</td>` +
+            `<td>${x.formats}</td>` +
+            `<td>${escapeHtml(x.reason || '')}</td></tr>`
+          ).join('');
+          const summary = j.summary;
+          diagBody.innerHTML =
+            `<div style="font-size:12px;color:#888;margin-bottom:8px;">` +
+            `cookies used: ${j.cookies_used ? 'yes' : 'no'} · ` +
+            `usable clients: ${summary.usable_clients.length ? summary.usable_clients.join(', ') : 'none'}` +
+            `</div>` +
+            `<table class="diag-table">` +
+            `<thead><tr><th>Client</th><th>Status</th><th>Formats</th><th>Reason</th></tr></thead>` +
+            `<tbody>${rows}</tbody></table>`;
+        }
+      } catch (e) {
+        diagBody.innerHTML = `<span class="bad">${escapeHtml(e.message)}</span>`;
+      } finally {
+        btnDiagnose.disabled = false;
+      }
     });
 
     btnDeleteCookies.addEventListener('click', async () => {
