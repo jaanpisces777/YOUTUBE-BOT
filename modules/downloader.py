@@ -5,7 +5,7 @@ import tempfile
 from pathlib import Path
 
 from .config import (
-    DOWNLOAD_CLIENTS, DOWNLOAD_TIMEOUT, MAX_DOWNLOAD_BYTES,
+    BASE_DIR, DOWNLOAD_CLIENTS, DOWNLOAD_TIMEOUT, MAX_DOWNLOAD_BYTES,
     MIME_BY_EXT, UA_OK_RE, YTDLP,
 )
 
@@ -28,7 +28,8 @@ def _ytdlp_cmd(url, mode, tmpdir, client_list, cookies_file,
     ]
     if mode == "audio":
         cmd += ["-f", "bestaudio/best"]
-    # Video mode: no -f, use yt-dlp default "best" (handles HLS)
+    # Video mode: no -f — yt-dlp's default "best" selector picks mp4, webm
+    # or HLS (m3u8) formats automatically. This is what makes visionos work.
     cmd += [
         "-o", out_template,
         "--restrict-filenames", "--no-part",
@@ -49,14 +50,15 @@ def _interpret_failure(stderr: str, returncode: int) -> str:
     msg = tail[-1] if tail else f"yt-dlp exited {returncode}"
     low = stderr.lower()
     if "sabr-only" in low:
-        return ("YouTube is serving SABR-only streams. Add cookies to unlock "
-                "higher-quality formats.")
+        return ("YouTube is serving SABR-only streams. "
+                "Add cookies.txt to unlock higher-quality formats.")
     if "n challenge" in low:
         return ("yt-dlp needs a JavaScript runtime (node/quickjs) to solve "
-                "the n-sig challenge. Install node on the server.")
+                "the n-sig challenge. Install node on the server: "
+                "pkg install nodejs  (or apt-get install -y nodejs)")
     if "gvs po token" in low or "po token" in low:
         return ("YouTube requires a PO token for this client. "
-                "Add cookies.txt (extension or file upload) to authenticate.")
+                "Add cookies.txt (UI upload or browser extension) to authenticate.")
     if "drm" in low:
         return "YouTube is serving DRM-protected formats to this client."
     if "403" in msg and "forbidden" in low:
@@ -95,15 +97,28 @@ def download_with_ytdlp(url, mode, tmpdir, client_list=None,
     proc, stderr = _run_ytdlp(cmd, DOWNLOAD_TIMEOUT, on_log)
 
     if proc.returncode != 0:
-        # If we're hitting a 403 and cookies were already sent, it's a
-        # hard block (wrong account / IP / DRM). If cookies weren't sent,
-        # surface the actionable message.
-        has_cookies = bool(cookies_file)
         low = stderr.lower()
+        has_cookies = bool(cookies_file)
+
         if "403" in low and "forbidden" in low and not has_cookies:
+            # This is the most common failure right now. Tell the user
+            # exactly what to do rather than just "403 Forbidden".
+            upload_target = str(BASE_DIR / "cookies.txt")
+            extra = []
+            if not shutil.which("node") and not shutil.which("quickjs"):
+                extra.append("also install node: pkg install nodejs")
+            if not shutil.which("ffmpeg"):
+                extra.append("install ffmpeg for HLS mux: pkg install ffmpeg")
+            hint = ""
+            if extra:
+                hint = " (" + "; ".join(extra) + ")"
             raise RuntimeError(
-                "Download 403 Forbidden — no cookies on the request. "
-                "Add cookies.txt via the UI or the extension, then retry."
+                f"Download 403 Forbidden — YouTube requires authentication. "
+                f"Steps: 1) export cookies.txt from a logged-in YouTube session "
+                f"with the 'Get cookies.txt LOCALLY' browser extension; "
+                f"2) upload it in the UI file picker, or POST to /cookies, "
+                f"or scp it to {upload_target}. "
+                f"After that, retry Download.{hint}"
             )
         raise RuntimeError(_interpret_failure(stderr, proc.returncode))
 
