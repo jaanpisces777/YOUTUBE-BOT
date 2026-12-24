@@ -27,12 +27,8 @@ def _ytdlp_cmd(url, mode, tmpdir, client_list, cookies_file,
         "--retries", "5", "--fragment-retries", "5", "--socket-timeout", "30",
     ]
     if mode == "audio":
-        # Audio-only: request best audio stream explicitly.
         cmd += ["-f", "bestaudio/best"]
-    # Video mode: no -f — yt-dlp uses its default "best" selector, which
-    # handles mp4, webm, and HLS (m3u8) formats automatically. This is
-    # what makes visionos work, since it returns HLS streams that don't
-    # match an ext=mp4 selector.
+    # Video mode: no -f, use yt-dlp default "best" (handles HLS)
     cmd += [
         "-o", out_template,
         "--restrict-filenames", "--no-part",
@@ -51,33 +47,32 @@ def _ytdlp_cmd(url, mode, tmpdir, client_list, cookies_file,
 def _interpret_failure(stderr: str, returncode: int) -> str:
     tail = stderr.strip().splitlines()
     msg = tail[-1] if tail else f"yt-dlp exited {returncode}"
-    if "SABR-only" in stderr:
-        return ("YouTube is serving SABR-only streams. Try another client, "
-                "add cookies, or retry later.")
-    if "n challenge" in stderr:
+    low = stderr.lower()
+    if "sabr-only" in low:
+        return ("YouTube is serving SABR-only streams. Add cookies to unlock "
+                "higher-quality formats.")
+    if "n challenge" in low:
         return ("yt-dlp needs a JavaScript runtime (node/quickjs) to solve "
-                "the n-sig challenge.")
-    if "GVS PO Token" in stderr:
-        return "YouTube requires a PO token for this client. Add cookies."
-    if "DRM" in stderr:
+                "the n-sig challenge. Install node on the server.")
+    if "gvs po token" in low or "po token" in low:
+        return ("YouTube requires a PO token for this client. "
+                "Add cookies.txt (extension or file upload) to authenticate.")
+    if "drm" in low:
         return "YouTube is serving DRM-protected formats to this client."
+    if "403" in msg and "forbidden" in low:
+        return ("Download 403 Forbidden — YouTube CDN rejected the stream URL. "
+                "Add cookies.txt to authenticate, or try another client.")
     return msg[:300]
 
 
-def download_with_ytdlp(url, mode, tmpdir, client_list=None,
-                        cookies_file=None, user_agent="", visitor_data="",
-                        on_log=None):
-    """Run yt-dlp once with the given clients. Returns the produced Path."""
-    clients = client_list or DOWNLOAD_CLIENTS
-    cmd = _ytdlp_cmd(url, mode, tmpdir, ",".join(clients),
-                     cookies_file, user_agent, visitor_data)
+def _run_ytdlp(cmd, timeout, on_log):
     if on_log:
         on_log(f"yt-dlp: {' '.join(cmd)}")
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=DOWNLOAD_TIMEOUT)
+                              timeout=timeout)
     except subprocess.TimeoutExpired:
-        raise TimeoutError(f"yt-dlp timed out after {DOWNLOAD_TIMEOUT}s")
+        raise TimeoutError(f"yt-dlp timed out after {timeout}s")
 
     for line in (proc.stdout or "").splitlines():
         if on_log:
@@ -87,7 +82,29 @@ def download_with_ytdlp(url, mode, tmpdir, client_list=None,
         if on_log:
             on_log(f"yt-dlp! {line}")
 
+    return proc, stderr
+
+
+def download_with_ytdlp(url, mode, tmpdir, client_list=None,
+                        cookies_file=None, user_agent="", visitor_data="",
+                        on_log=None):
+    """Run yt-dlp once with the given clients. Returns the produced Path."""
+    clients = client_list or DOWNLOAD_CLIENTS
+    cmd = _ytdlp_cmd(url, mode, tmpdir, ",".join(clients),
+                     cookies_file, user_agent, visitor_data)
+    proc, stderr = _run_ytdlp(cmd, DOWNLOAD_TIMEOUT, on_log)
+
     if proc.returncode != 0:
+        # If we're hitting a 403 and cookies were already sent, it's a
+        # hard block (wrong account / IP / DRM). If cookies weren't sent,
+        # surface the actionable message.
+        has_cookies = bool(cookies_file)
+        low = stderr.lower()
+        if "403" in low and "forbidden" in low and not has_cookies:
+            raise RuntimeError(
+                "Download 403 Forbidden — no cookies on the request. "
+                "Add cookies.txt via the UI or the extension, then retry."
+            )
         raise RuntimeError(_interpret_failure(stderr, proc.returncode))
 
     produced = sorted(
