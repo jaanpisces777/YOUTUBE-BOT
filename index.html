@@ -78,6 +78,18 @@
       font-size: 11px;
     }
 
+    .cookie-status {
+      font-size: 12px;
+      margin-bottom: 8px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      display: none;
+    }
+    .cookie-status.show { display: block; }
+    .cookie-status.ok { background: #1a3a1a; color: #8cff8c; }
+    .cookie-status.warn { background: #3a2a1a; color: #ffcc66; }
+    .cookie-status.err { background: #3a1a1a; color: #ff8c8c; }
+
     .progress-wrap { margin-top: 16px; display: none; }
     .progress-wrap.show { display: block; }
     .progress-track {
@@ -193,19 +205,23 @@
       <option value="audio">🎵 Audio only</option>
     </select>
 
+    <div id="cookieStatus" class="cookie-status"></div>
+
     <label class="field-label" for="cookiesFile">cookies.txt (optional — needed for SABR/PO-token videos)</label>
     <input id="cookiesFile" type="file" accept=".txt" />
     <div class="cookies-help">
       Export YouTube cookies with a browser extension like
-      <code>Get cookies.txt LOCALLY</code>, then upload here. Alternatively,
-      open the URL in a new tab, press Play for ~5 seconds, then return and
-      click "Play 5s &amp; retry" — the app will reuse that session's
-      visitor data.
+      <code>Get cookies.txt LOCALLY</code>, then upload here. If you have the
+      YY cookie-sender extension installed, it will POST cookies to this server
+      automatically — just click its icon on any YouTube tab.
     </div>
 
     <div class="row">
       <button id="btn">Download</button>
       <button id="btnWarm" class="secondary" title="Opens YouTube in a new tab so you can play the video for 5 seconds, then returns here.">Play 5s &amp; retry</button>
+    </div>
+    <div class="row" style="margin-top:8px;">
+      <button id="btnDeleteCookies" class="secondary" title="Remove the server-side cookies.txt.">Delete server cookies</button>
     </div>
 
     <div id="progressWrap" class="progress-wrap">
@@ -234,8 +250,10 @@
     const urlEl = $('url');
     const fmtEl = $('format');
     const cookiesFileEl = $('cookiesFile');
+    const cookieStatusEl = $('cookieStatus');
     const btnEl = $('btn');
     const btnWarm = $('btnWarm');
+    const btnDeleteCookies = $('btnDeleteCookies');
     const statusEl = $('status');
     const progressWrap = $('progressWrap');
     const progressFill = $('progressFill');
@@ -267,6 +285,14 @@
     function clearStatus() {
       statusEl.className = 'status';
       statusEl.innerHTML = '';
+    }
+    function setCookieStatus(msg, type = 'ok') {
+      cookieStatusEl.className = 'cookie-status show ' + type;
+      cookieStatusEl.innerHTML = msg;
+    }
+    function clearCookieStatus() {
+      cookieStatusEl.className = 'cookie-status';
+      cookieStatusEl.innerHTML = '';
     }
     function showProgress(label = 'Preparing…') {
       progressWrap.classList.add('show');
@@ -301,11 +327,22 @@
 
     clearLogBtn.addEventListener('click', () => { logEl.innerHTML = ''; });
 
-    // Try to read a visitorData value that YouTube sets. This is best-effort:
-    // YouTube's real visitor_id cookie is HttpOnly, so document.cookie can't
-    // see it. If the user opened youtube.com in the same origin (not possible
-    // in a normal browser), we could read it. Otherwise we get nothing and
-    // fall back to cookies + user-agent only.
+    async function refreshHealth() {
+      try {
+        const r = await fetch('/health');
+        const h = await r.json();
+        const bits = [];
+        bits.push(h.local_cookies
+          ? `cookies: ${h.cookie_rows} rows ✓`
+          : 'cookies: none');
+        bits.push(h.js_runtime ? `JS: ${h.js_runtime.split('/').pop()}` : 'JS: none');
+        bits.push(h.ffmpeg ? 'ffmpeg: ✓' : 'ffmpeg: none');
+        setCookieStatus(bits.join(' · '), h.local_cookies ? 'ok' : 'warn');
+      } catch (_) {}
+    }
+
+    refreshHealth();
+
     function readVisitorData() {
       try {
         const m = document.cookie.match(/(?:^|;\s*)VISITOR_INFO1_LIVE=([^;]+)/);
@@ -355,7 +392,10 @@
       log(`User-Agent: ${userAgent}`, 'step');
       if (visitorData) log(`visitorData: ${visitorData.slice(0, 24)}…`, 'step');
       else log('visitorData: (not available from this origin)', 'warn');
-      log(cookies ? `cookies: ${cookies.length} bytes supplied` : 'cookies: none', cookies ? 'ok' : 'warn');
+      log(cookies
+          ? `cookies: ${cookies.length} bytes supplied`
+          : 'cookies: none (using server-side cookies.txt if present)',
+          cookies ? 'ok' : 'step');
 
       btnEl.disabled = true;
       btnWarm.disabled = true;
@@ -365,8 +405,6 @@
 
       const t0 = performance.now();
       try {
-        // Use multipart when cookies are present so a large cookies.txt isn't
-        // stuffed into a JSON body.
         let res;
         if (cookies) {
           const fd = new FormData();
@@ -479,18 +517,27 @@
 
     btnEl.addEventListener('click', doDownload);
 
-    // "Play 5s & retry": open the video in a new tab so the user can play it
-    // for a few seconds (this primes YouTube's own session cookies in that
-    // tab). Then return here, optionally pick cookies.txt, and retry.
     btnWarm.addEventListener('click', () => {
       const url = urlEl.value.trim();
       if (!url) {
         setStatus('Paste a URL first.', 'error');
         return;
       }
-      log('Opening video in new tab. Play it for ~5 seconds, then return here and click Download.', 'info');
+      log('Opening video in new tab. Play for ~5s, then return and click Download.', 'info');
       window.open(url, '_blank', 'noopener');
       setStatus('Play the video for ~5s in the new tab, then click Download here.', 'info');
+    });
+
+    btnDeleteCookies.addEventListener('click', async () => {
+      if (!confirm('Remove the server-side cookies.txt?')) return;
+      try {
+        const r = await fetch('/cookies/delete', { method: 'POST' });
+        const j = await r.json();
+        log(`Delete cookies: ${j.removed ? 'removed' : 'not present'}`, 'info');
+        refreshHealth();
+      } catch (e) {
+        log(`Delete cookies failed: ${e.message}`, 'err');
+      }
     });
 
     function triggerDownload(blob, filename) {
