@@ -29,9 +29,7 @@ logging.basicConfig(
 )
 log = logging.getLogger("ytdl")
 
-# Preferred: yt-dlp (maintained, handles PO tokens / cipher / anti-bot).
 YTDLP = shutil.which("yt-dlp")
-# Fallback: pytubefix. Kept only as a last resort.
 try:
     from pytubefix import YouTube
     PYTUBEFIX = True
@@ -51,6 +49,7 @@ _download_sem = threading.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 
 DOWNLOAD_TIMEOUT = int(os.environ.get("DOWNLOAD_TIMEOUT", "300"))
 MAX_DOWNLOAD_BYTES = int(os.environ.get("MAX_DOWNLOAD_BYTES", str(2 * 1024**3)))
+MAX_COOKIE_BYTES = int(os.environ.get("MAX_COOKIE_BYTES", str(256 * 1024)))
 
 _YT_RE = re.compile(
     r"^(?:https?://)?(?:www\.|m\.)?"
@@ -66,6 +65,11 @@ _MIME_BY_EXT = {
     ".opus": "audio/opus",
 }
 
+# Acceptable UA: anything that's plausibly a browser UA. Reject obviously
+# bogus strings so a malicious client can't inject flags via the user-agent
+# (yt-dlp passes it as a single value, but be defensive).
+_UA_OK_RE = re.compile(r"^[\x20-\x7e]{20,512}$")
+
 
 def sanitize(name) -> str:
     if not isinstance(name, str):
@@ -80,7 +84,6 @@ def _has_ffmpeg() -> bool:
 
 
 def _js_runtime() -> str:
-    """Return which JS runtime yt-dlp can use, if any."""
     for name in ("node", "nodejs", "qjs", "quickjs", "deno", "bun"):
         path = shutil.which(name)
         if path:
@@ -88,12 +91,60 @@ def _js_runtime() -> str:
     return ""
 
 
+def _valid_ua(ua: str) -> bool:
+    return bool(ua and _UA_OK_RE.match(ua))
+
+
+# --------------------------------------------------------------------------
+# Cookie handling
+# --------------------------------------------------------------------------
+
+def _write_temp_cookies(content: str, tmpdir: Path) -> Path:
+    """Write Netscape-format cookies to a temp file, validating size and
+    basic structure. Raises ValueError on obviously wrong input."""
+    if not content:
+        raise ValueError("Empty cookies content")
+    if len(content.encode("utf-8")) > MAX_COOKIE_BYTES:
+        raise ValueError(f"cookies too large (>{MAX_COOKIE_BYTES} bytes)")
+
+    # Netscape cookies.txt must either start with "# Netscape HTTP Cookie File"
+    # or have at least one tab-separated line with 7 fields.
+    lines = content.splitlines()
+    has_header = any(
+        line.startswith("# Netscape HTTP Cookie File")
+        for line in lines[:5]
+    )
+    has_data_line = any(
+        line and not line.startswith("#") and line.count("\t") >= 6
+        for line in lines
+    )
+    if not (has_header or has_data_line):
+        raise ValueError(
+            "cookies.txt doesn't look like Netscape format "
+            "(expected '# Netscape HTTP Cookie File' header or tab-separated rows)"
+        )
+
+    path = tmpdir / "cookies.txt"
+    path.write_text(content, encoding="utf-8")
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+    return path
+
+
 # --------------------------------------------------------------------------
 # yt-dlp path
 # --------------------------------------------------------------------------
 
-def _ytdlp_download(url: str, mode: str, tmpdir: Path) -> Path:
-    """Download with yt-dlp into tmpdir. Returns path of the produced file."""
+def _ytdlp_download(
+    url: str,
+    mode: str,
+    tmpdir: Path,
+    cookies_content: str = "",
+    user_agent: str = "",
+    visitor_data: str = "",
+) -> Path:
     if mode == "audio":
         fmt = "bestaudio[ext=m4a]/bestaudio/best"
     else:
@@ -104,16 +155,6 @@ def _ytdlp_download(url: str, mode: str, tmpdir: Path) -> Path:
         )
 
     out_template = str(tmpdir / "%(title).120B [%(id)s].%(ext)s")
-
-    # Client selection. Current state of YouTube's anti-download measures
-    # (as of late 2026, observed from this device):
-    #   - tv:         DRM experiment → all formats DRM-protected, unusable
-    #   - android_vr: requires GVS PO token → 403 without it
-    #   - ios:        SABR-only experiment → no stream URLs
-    #   - web_safari: usually returns usable progressive/adaptive formats
-    #   - web:        works when JS runtime can solve n-sig
-    #   - android:    sometimes works, sometimes SABR-gated
-    #   - visionos:   HLS-only fallback
     client_list = "web_safari,web,android,visionos"
 
     cmd = [
@@ -133,10 +174,31 @@ def _ytdlp_download(url: str, mode: str, tmpdir: Path) -> Path:
         url,
     ]
 
-    cookies_file = Path(__file__).parent / "cookies.txt"
-    if cookies_file.exists():
-        cmd += ["--cookies", str(cookies_file)]
-        log.info("yt-dlp: using cookies.txt")
+    # User-Agent: if the client sent one, use it so yt-dlp looks like that browser.
+    if _valid_ua(user_agent):
+        cmd += ["--user-agent", user_agent]
+        log.info("yt-dlp: using client User-Agent")
+
+    # visitorData: helps YouTube associate this request with the same visitor
+    # whose cookies we might be using. YT_DLP accepts this via extractor-args.
+    if visitor_data and re.match(r"^[A-Za-z0-9_\-%.=]{10,512}$", visitor_data):
+        cmd += ["--extractor-args",
+                f"youtube:visitor_data={visitor_data}"]
+        log.info("yt-dlp: using client visitorData")
+
+    # Cookies: prefer client-supplied, else fall back to a local cookies.txt.
+    if cookies_content:
+        try:
+            cookie_path = _write_temp_cookies(cookies_content, tmpdir)
+            cmd += ["--cookies", str(cookie_path)]
+            log.info("yt-dlp: using client-supplied cookies")
+        except ValueError as e:
+            log.warning("client cookies rejected: %s", e)
+    else:
+        local_cookies = Path(__file__).parent / "cookies.txt"
+        if local_cookies.exists():
+            cmd += ["--cookies", str(local_cookies)]
+            log.info("yt-dlp: using local cookies.txt")
 
     log.info("yt-dlp: %s", " ".join(cmd))
     try:
@@ -156,25 +218,24 @@ def _ytdlp_download(url: str, mode: str, tmpdir: Path) -> Path:
         log.warning("yt-dlp! %s", line)
 
     if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        tail = stderr_text.strip().splitlines()
         msg = tail[-1] if tail else f"yt-dlp exited {proc.returncode}"
-        # Add actionable hints for the known failure modes
         if "SABR-only" in stderr_text:
             msg = ("YouTube is serving SABR-only streams to this session. "
-                   "Add cookies.txt for authenticated access, or retry later.")
+                   "Add cookies, or play the video in your browser first "
+                   "and retry.")
         elif "n challenge solving failed" in stderr_text:
-            msg = ("yt-dlp needs a JavaScript runtime to solve the n-sig "
-                   "challenge. Install node (or quickjs) and restart.")
-        elif "GVS PO Token" in stderr_text and "cookies" not in " ".join(cmd):
+            msg = ("yt-dlp needs a JavaScript runtime for the n-sig challenge. "
+                   "Install node (or quickjs) and restart.")
+        elif "GVS PO Token" in stderr_text:
             msg = ("YouTube requires a PO token for this client. "
-                   "Add cookies.txt for authenticated access.")
+                   "Provide cookies from a logged-in session.")
         elif "DRM protected" in stderr_text:
-            msg = ("YouTube is serving DRM-protected formats to this client. "
-                   "Add cookies.txt, or retry later.")
+            msg = "YouTube is serving DRM-protected formats to this client."
         raise RuntimeError(f"yt-dlp failed: {msg[:300]}")
 
     produced = sorted(
-        (p for p in tmpdir.iterdir() if p.is_file()),
+        (p for p in tmpdir.iterdir() if p.is_file() and p.name != "cookies.txt"),
         key=lambda p: p.stat().st_size,
         reverse=True,
     )
@@ -188,7 +249,7 @@ def _ytdlp_download(url: str, mode: str, tmpdir: Path) -> Path:
 
 
 # --------------------------------------------------------------------------
-# pytubefix fallback (only used if yt-dlp is not installed)
+# pytubefix fallback
 # --------------------------------------------------------------------------
 
 CLIENT_ORDER = [
@@ -234,10 +295,7 @@ def _pick_stream(yt, mode: str):
             .order_by("resolution").desc().first()
         )
         if stream is None:
-            raise ValueError(
-                "No progressive video stream available "
-                "(adaptive requires ffmpeg muxing; install yt-dlp instead)"
-            )
+            raise ValueError("No progressive video stream available")
     return stream
 
 
@@ -260,11 +318,20 @@ def _pytubefix_download(url: str, mode: str, tmpdir: Path) -> Path:
 # Unified download
 # --------------------------------------------------------------------------
 
-def download_video(url: str, mode: str) -> Path:
+def download_video(
+    url: str,
+    mode: str,
+    cookies_content: str = "",
+    user_agent: str = "",
+    visitor_data: str = "",
+) -> Path:
     tmpdir = Path(tempfile.mkdtemp(prefix="ytdl_"))
     try:
         if YTDLP:
-            return _ytdlp_download(url, mode, tmpdir)
+            return _ytdlp_download(url, mode, tmpdir,
+                                   cookies_content=cookies_content,
+                                   user_agent=user_agent,
+                                   visitor_data=visitor_data)
         if PYTUBEFIX:
             return _pytubefix_download(url, mode, tmpdir)
         raise RuntimeError("No downloader available (install yt-dlp)")
@@ -285,9 +352,30 @@ def sw():
 
 @app.route("/download", methods=["POST"])
 def download():
-    data = request.get_json(silent=True) or {}
-    url = (data.get("url") or "").strip()
-    mode = (data.get("format") or "video").strip().lower()
+    # Support both JSON and multipart (so a cookies.txt upload works).
+    if request.content_type and request.content_type.startswith("multipart/form-data"):
+        url = (request.form.get("url") or "").strip()
+        mode = (request.form.get("format") or "video").strip().lower()
+        cookies_content = ""
+        user_agent = (request.headers.get("User-Agent") or "").strip()
+        visitor_data = (request.form.get("visitor_data") or "").strip()
+        f = request.files.get("cookies")
+        if f is not None:
+            raw = f.read(MAX_COOKIE_BYTES + 1)
+            if len(raw) > MAX_COOKIE_BYTES:
+                return jsonify({"message": "cookies file too large"}), 400
+            try:
+                cookies_content = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                return jsonify({"message": "cookies file is not UTF-8 text"}), 400
+    else:
+        data = request.get_json(silent=True) or {}
+        url = (data.get("url") or "").strip()
+        mode = (data.get("format") or "video").strip().lower()
+        cookies_content = (data.get("cookies") or "").strip()
+        user_agent = (data.get("user_agent") or "").strip() or \
+                     (request.headers.get("User-Agent") or "").strip()
+        visitor_data = (data.get("visitor_data") or "").strip()
 
     if not url:
         return jsonify({"message": "Missing URL"}), 400
@@ -302,7 +390,12 @@ def download():
         ), 429
 
     try:
-        path = download_video(url, mode)
+        path = download_video(
+            url, mode,
+            cookies_content=cookies_content,
+            user_agent=user_agent,
+            visitor_data=visitor_data,
+        )
     except ValueError as e:
         return jsonify({"message": str(e)}), 400
     except TimeoutError as e:
@@ -341,7 +434,8 @@ def health():
             "pytubefix": PYTUBEFIX,
             "ffmpeg": _has_ffmpeg(),
             "js_runtime": _js_runtime() or False,
-            "cookies": (Path(__file__).parent / "cookies.txt").exists(),
+            "local_cookies": (Path(__file__).parent / "cookies.txt").exists(),
+            "accepts_client_cookies": True,
             "max_concurrent_downloads": MAX_CONCURRENT_DOWNLOADS,
             "download_timeout": DOWNLOAD_TIMEOUT,
         }
