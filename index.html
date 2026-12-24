@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -8,210 +9,127 @@
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
       font-family: system-ui, -apple-system, sans-serif;
-      background: #0f0f0f;
-      color: #f1f1f1;
-      min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 20px;
+      background: #0f0f0f; color: #f1f1f1;
+      min-height: 100vh; display: flex; align-items: center;
+      justify-content: center; padding: 20px;
     }
     .card {
-      background: #1c1c1c;
-      border: 1px solid #2a2a2a;
-      border-radius: 12px;
-      padding: 32px;
-      width: 100%;
-      max-width: 640px;
+      background: #1c1c1c; border: 1px solid #2a2a2a; border-radius: 12px;
+      padding: 28px; width: 100%; max-width: 700px;
       box-shadow: 0 8px 32px rgba(0,0,0,0.4);
     }
-    h1 { font-size: 22px; margin-bottom: 8px; display: flex; align-items: center; gap: 8px; }
-    p.sub { color: #888; font-size: 14px; margin-bottom: 24px; }
+    h1 { font-size: 22px; margin-bottom: 8px; }
+    p.sub { color: #888; font-size: 14px; margin-bottom: 20px; }
     input[type=url], select {
-      width: 100%;
-      padding: 12px 14px;
-      background: #0f0f0f;
-      border: 1px solid #333;
-      border-radius: 8px;
-      color: #f1f1f1;
-      font-size: 14px;
-      margin-bottom: 12px;
-      outline: none;
-      transition: border-color .15s;
+      width: 100%; padding: 12px 14px; background: #0f0f0f;
+      border: 1px solid #333; border-radius: 8px; color: #f1f1f1;
+      font-size: 14px; margin-bottom: 12px; outline: none;
     }
     input[type=url]:focus, select:focus { border-color: #ff0033; }
     button {
-      width: 100%;
-      padding: 12px;
-      background: #ff0033;
-      color: #fff;
-      border: none;
-      border-radius: 8px;
-      font-size: 15px;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background .15s;
+      width: 100%; padding: 12px; background: #ff0033; color: #fff;
+      border: none; border-radius: 8px; font-size: 15px; font-weight: 600;
+      cursor: pointer; transition: background .15s;
     }
     button:hover:not(:disabled) { background: #cc0029; }
     button:disabled { opacity: .5; cursor: not-allowed; }
     button.secondary { background: #333; }
     button.secondary:hover:not(:disabled) { background: #444; }
     button.small { padding: 8px; font-size: 13px; }
-    label.field-label {
-      display: block;
-      font-size: 12px;
-      color: #888;
-      margin-bottom: 4px;
-      margin-top: 8px;
-    }
-    .cookies-help {
-      font-size: 12px;
-      color: #666;
-      margin-top: 4px;
-      margin-bottom: 12px;
-      line-height: 1.5;
-    }
-    .cookies-help code {
-      background: #0f0f0f;
-      padding: 1px 5px;
-      border-radius: 3px;
-      color: #bbb;
-      font-size: 11px;
-    }
+
     .cookie-status {
-      font-size: 12px;
-      margin-bottom: 8px;
-      padding: 8px 10px;
-      border-radius: 6px;
-      display: none;
+      font-size: 12px; margin-bottom: 8px; padding: 8px 10px;
+      border-radius: 6px; display: none;
     }
     .cookie-status.show { display: block; }
     .cookie-status.ok { background: #1a3a1a; color: #8cff8c; }
     .cookie-status.warn { background: #3a2a1a; color: #ffcc66; }
-    .cookie-status.err { background: #3a1a1a; color: #ff8c8c; }
 
-    .progress-wrap { margin-top: 16px; display: none; }
-    .progress-wrap.show { display: block; }
-    .progress-track {
-      height: 8px;
-      background: #2a2a2a;
-      border-radius: 99px;
-      overflow: hidden;
-      position: relative;
+    .stages {
+      margin-top: 16px; background: #0a0a0a; border: 1px solid #2a2a2a;
+      border-radius: 8px; overflow: hidden;
     }
-    .progress-fill {
-      height: 100%;
-      width: 0%;
+    .stage {
+      padding: 10px 14px; border-bottom: 1px solid #2a2a2a;
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .stage:last-child { border-bottom: none; }
+    .stage-head {
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: 13px;
+    }
+    .stage-label { color: #ccc; }
+    .stage-status {
+      font-size: 11px; padding: 2px 6px; border-radius: 4px;
+      text-transform: uppercase; letter-spacing: 0.03em;
+    }
+    .stage-status.pending  { background: #2a2a2a; color: #666; }
+    .stage-status.active   { background: #1a2a3a; color: #7cc4ff; }
+    .stage-status.done     { background: #1a3a1a; color: #8cff8c; }
+    .stage-status.failed   { background: #3a1a1a; color: #ff8c8c; }
+    .stage-status.skipped  { background: #2a2a2a; color: #666; }
+    .stage-bar {
+      height: 6px; background: #2a2a2a; border-radius: 99px; overflow: hidden;
+    }
+    .stage-fill {
+      height: 100%; width: 0%; border-radius: 99px;
       background: linear-gradient(90deg, #ff0033, #ff5c7a);
-      border-radius: 99px;
       transition: width .2s ease;
     }
-    .progress-fill.indeterminate {
-      width: 35%;
-      animation: slide 1.2s ease-in-out infinite;
+    .stage-fill.indeterminate {
+      width: 35%; animation: slide 1.2s ease-in-out infinite;
     }
     @keyframes slide {
-      0%   { transform: translateX(-100%); }
+      0% { transform: translateX(-100%); }
       100% { transform: translateX(300%); }
     }
-    .progress-meta {
-      display: flex;
-      justify-content: space-between;
-      font-size: 12px;
-      color: #888;
-      margin-top: 6px;
-      font-variant-numeric: tabular-nums;
-    }
+    .stage-detail { font-size: 11px; color: #888; }
 
     .log-wrap {
-      margin-top: 16px;
-      background: #0a0a0a;
-      border: 1px solid #2a2a2a;
-      border-radius: 8px;
-      overflow: hidden;
-      display: none;
+      margin-top: 16px; background: #0a0a0a; border: 1px solid #2a2a2a;
+      border-radius: 8px; overflow: hidden;
     }
-    .log-wrap.show { display: block; }
     .log-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      padding: 8px 12px;
-      background: #141414;
-      border-bottom: 1px solid #2a2a2a;
-      font-size: 12px;
-      color: #888;
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 8px 12px; background: #141414;
+      border-bottom: 1px solid #2a2a2a; font-size: 12px; color: #888;
     }
-    .log-header button {
-      width: auto;
-      padding: 4px 10px;
-      font-size: 11px;
-      background: #2a2a2a;
-      font-weight: 500;
-    }
-    .log-header button:hover { background: #3a3a3a; }
     .log {
-      max-height: 220px;
-      overflow-y: auto;
-      padding: 8px 12px;
+      max-height: 220px; overflow-y: auto; padding: 8px 12px;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 12px;
-      line-height: 1.6;
-      color: #bbb;
+      font-size: 12px; line-height: 1.6; color: #bbb;
     }
     .log-line { white-space: pre-wrap; word-break: break-word; }
     .log-line .ts { color: #555; margin-right: 6px; }
     .log-line.info  { color: #7cc4ff; }
-    .log-line.step  { color: #ccc; }
     .log-line.ok    { color: #8cff8c; }
     .log-line.warn  { color: #ffcc66; }
     .log-line.err   { color: #ff8c8c; }
+    .log-line.debug { color: #666; }
 
     .status {
-      margin-top: 16px;
-      padding: 12px;
-      border-radius: 8px;
-      font-size: 14px;
-      display: none;
+      margin-top: 16px; padding: 12px; border-radius: 8px;
+      font-size: 14px; display: none;
     }
     .status.show { display: block; }
     .status.info { background: #1a2a3a; color: #7cc4ff; }
     .status.error { background: #3a1a1a; color: #ff8c8c; }
     .status.success { background: #1a3a1a; color: #8cff8c; }
     .spinner {
-      display: inline-block;
-      width: 14px; height: 14px;
-      border: 2px solid #fff3;
-      border-top-color: #fff;
-      border-radius: 50%;
-      animation: spin .8s linear infinite;
-      margin-right: 8px;
-      vertical-align: middle;
+      display: inline-block; width: 14px; height: 14px;
+      border: 2px solid #fff3; border-top-color: #fff;
+      border-radius: 50%; animation: spin .8s linear infinite;
+      margin-right: 8px; vertical-align: middle;
     }
     @keyframes spin { to { transform: rotate(360deg); } }
     .row { display: flex; gap: 8px; }
     .row > * { flex: 1; }
-
-    .diag-table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 12px;
-      margin-top: 12px;
-    }
-    .diag-table th, .diag-table td {
-      text-align: left;
-      padding: 6px 8px;
-      border-bottom: 1px solid #2a2a2a;
-    }
-    .diag-table th { color: #888; font-weight: 500; }
-    .diag-table .ok { color: #8cff8c; }
-    .diag-table .bad { color: #ff8c8c; }
   </style>
 </head>
 <body>
   <div class="card">
     <h1>🎬 YouTube Downloader</h1>
-    <p class="sub">Paste a YouTube URL, pick a format, hit download.</p>
+    <p class="sub">Paste a URL. Multiple progress bars show every stage.</p>
 
     <input id="url" type="url" placeholder="https://youtube.com/watch?v=..." />
 
@@ -222,46 +140,20 @@
 
     <div id="cookieStatus" class="cookie-status"></div>
 
-    <label class="field-label" for="cookiesFile">cookies.txt (optional — needed for SABR/PO-token videos)</label>
     <input id="cookiesFile" type="file" accept=".txt" />
-    <div class="cookies-help">
-      Export YouTube cookies with a browser extension like
-      <code>Get cookies.txt LOCALLY</code>, then upload here. If you have the
-      YY cookie-sender extension installed, it will POST cookies to this server
-      automatically — click its icon on any YouTube tab.
-    </div>
 
     <div class="row">
       <button id="btn">Download</button>
-      <button id="btnWarm" class="secondary" title="Opens YouTube in a new tab so you can play the video for 5 seconds, then returns here.">Play 5s &amp; retry</button>
-    </div>
-    <div class="row" style="margin-top:8px;">
-      <button id="btnDiagnose" class="secondary small" title="Probe each yt-dlp client to see which ones still return usable formats.">Diagnose clients</button>
-      <button id="btnDeleteCookies" class="secondary small">Delete server cookies</button>
+      <button id="btnDeleteCookies" class="secondary small" style="max-width:160px;">Delete server cookies</button>
     </div>
 
-    <div id="diagWrap" class="log-wrap" style="display:none;">
-      <div class="log-header">
-        <span>Client diagnostics</span>
-        <button id="closeDiag" type="button">Close</button>
-      </div>
-      <div id="diagBody" style="padding: 12px;"></div>
-    </div>
+    <div id="stages" class="stages" style="display:none;"></div>
 
-    <div id="progressWrap" class="progress-wrap">
-      <div class="progress-track">
-        <div id="progressFill" class="progress-fill"></div>
-      </div>
-      <div class="progress-meta">
-        <span id="progressLabel">Preparing…</span>
-        <span id="progressBytes"></span>
-      </div>
-    </div>
-
-    <div id="logWrap" class="log-wrap">
+    <div class="log-wrap" id="logWrap" style="display:none;">
       <div class="log-header">
         <span>Activity log</span>
-        <button id="clearLog" type="button">Clear</button>
+        <button id="clearLog" type="button" class="small"
+                style="width:auto;padding:4px 10px;background:#2a2a2a;">Clear</button>
       </div>
       <div id="log" class="log"></div>
     </div>
@@ -271,86 +163,32 @@
 
   <script>
     const $ = (id) => document.getElementById(id);
-    const urlEl = $('url');
-    const fmtEl = $('format');
-    const cookiesFileEl = $('cookiesFile');
-    const cookieStatusEl = $('cookieStatus');
-    const btnEl = $('btn');
-    const btnWarm = $('btnWarm');
-    const btnDiagnose = $('btnDiagnose');
+    const urlEl = $('url'), fmtEl = $('format'), cookiesFileEl = $('cookiesFile');
+    const cookieStatusEl = $('cookieStatus'), btnEl = $('btn');
     const btnDeleteCookies = $('btnDeleteCookies');
-    const statusEl = $('status');
-    const progressWrap = $('progressWrap');
-    const progressFill = $('progressFill');
-    const progressLabel = $('progressLabel');
-    const progressBytes = $('progressBytes');
-    const logWrap = $('logWrap');
-    const logEl = $('log');
-    const clearLogBtn = $('clearLog');
-    const diagWrap = $('diagWrap');
-    const diagBody = $('diagBody');
-    const closeDiag = $('closeDiag');
+    const statusEl = $('status'), stagesEl = $('stages');
+    const logWrap = $('logWrap'), logEl = $('log'), clearLogBtn = $('clearLog');
+
+    let currentJob = null;
+    let pollTimer = null;
 
     const ts = () => new Date().toLocaleTimeString([], { hour12: false });
-
     function escapeHtml(s) {
       return String(s).replace(/[&<>"']/g, c => ({
         '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
       }[c]));
     }
-    function log(msg, cls = 'step') {
-      logWrap.classList.add('show');
-      const line = document.createElement('div');
-      line.className = 'log-line ' + cls;
-      line.innerHTML = `<span class="ts">${ts()}</span>${escapeHtml(msg)}`;
-      logEl.appendChild(line);
-      logEl.scrollTop = logEl.scrollHeight;
-    }
     function setStatus(msg, type = 'info', spinner = false) {
       statusEl.className = 'status show ' + type;
       statusEl.innerHTML = (spinner ? '<span class="spinner"></span>' : '') + escapeHtml(msg);
     }
-    function clearStatus() {
-      statusEl.className = 'status';
-      statusEl.innerHTML = '';
-    }
-    function setCookieStatus(msg, type = 'ok') {
+    function clearStatus() { statusEl.className = 'status'; statusEl.innerHTML = ''; }
+    function setCookieStatus(msg, type) {
       cookieStatusEl.className = 'cookie-status show ' + type;
       cookieStatusEl.innerHTML = msg;
     }
-    function showProgress(label = 'Preparing…') {
-      progressWrap.classList.add('show');
-      progressLabel.textContent = label;
-      progressBytes.textContent = '';
-    }
-    function hideProgress() {
-      progressWrap.classList.remove('show');
-      progressFill.classList.remove('indeterminate');
-      progressFill.style.width = '0%';
-      progressFill.style.background = '';
-      progressLabel.textContent = '';
-      progressBytes.textContent = '';
-    }
-    function setProgress(pct, label) {
-      progressFill.classList.remove('indeterminate');
-      progressFill.style.width = Math.max(0, Math.min(100, pct)) + '%';
-      if (label) progressLabel.textContent = label;
-    }
-    function setIndeterminate(label) {
-      progressFill.classList.add('indeterminate');
-      progressFill.style.width = '';
-      if (label) progressLabel.textContent = label;
-    }
-    function fmtBytes(n) {
-      if (!n && n !== 0) return '';
-      const units = ['B','KB','MB','GB'];
-      let i = 0;
-      while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
-      return `${n.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
-    }
-
-    clearLogBtn.addEventListener('click', () => { logEl.innerHTML = ''; });
-    closeDiag.addEventListener('click', () => { diagWrap.style.display = 'none'; });
+    function clearLog() { logEl.innerHTML = ''; }
+    clearLogBtn.addEventListener('click', clearLog);
 
     async function refreshHealth() {
       try {
@@ -369,263 +207,141 @@
         setCookieStatus(bits.join(' · '), ok ? 'ok' : 'warn');
       } catch (_) {}
     }
-
     refreshHealth();
 
-    function readVisitorData() {
-      try {
-        const m = document.cookie.match(/(?:^|;\s*)VISITOR_INFO1_LIVE=([^;]+)/);
-        if (m) return decodeURIComponent(m[1]);
-      } catch (_) {}
-      return '';
+    function renderStages(snapshot) {
+      if (!snapshot) return;
+      stagesEl.style.display = 'block';
+      stagesEl.innerHTML = snapshot.stages.map(s => {
+        const pct = Math.round((s.progress || 0) * 100);
+        const indet = s.status === 'active' && (s.progress || 0) === 0;
+        return `
+          <div class="stage">
+            <div class="stage-head">
+              <span class="stage-label">${escapeHtml(s.label)}</span>
+              <span class="stage-status ${s.status}">${escapeHtml(s.status)}</span>
+            </div>
+            <div class="stage-bar">
+              <div class="stage-fill ${indet ? 'indeterminate' : ''}"
+                   style="${indet ? '' : 'width:' + pct + '%'}"></div>
+            </div>
+            <div class="stage-detail">${escapeHtml(s.detail || '')}</div>
+          </div>`;
+      }).join('');
     }
 
-    async function readCookiesFile() {
-      const f = cookiesFileEl.files && cookiesFileEl.files[0];
-      if (!f) return '';
-      if (f.size > 256 * 1024) {
-        throw new Error('cookies.txt is too large (>256 KB)');
+    function renderLog(events, lastCount) {
+      // Only append new events to avoid scrolling flicker.
+      if (!events || events.length === 0) return lastCount;
+      logWrap.style.display = 'block';
+      for (let i = lastCount; i < events.length; i++) {
+        const ev = events[i];
+        const line = document.createElement('div');
+        line.className = 'log-line ' + (ev.level || 'info');
+        line.innerHTML = `<span class="ts">${escapeHtml(ev.ts)}</span>` +
+                         `${escapeHtml(ev.msg)}`;
+        logEl.appendChild(line);
       }
-      return await f.text();
+      if (events.length > lastCount) logEl.scrollTop = logEl.scrollHeight;
+      return events.length;
     }
 
-    async function doDownload() {
+    async function pollJob(jid) {
+      let lastEventCount = 0;
+      let done = false;
+      while (!done) {
+        await new Promise(r => setTimeout(r, 500));
+        let snap;
+        try {
+          const r = await fetch('/status/' + jid);
+          if (!r.ok) throw new Error('status ' + r.status);
+          snap = await r.json();
+        } catch (e) {
+          clearStatus();
+          setStatus('❌ lost connection: ' + e.message, 'error');
+          done = true;
+          break;
+        }
+        renderStages(snap);
+        lastEventCount = renderLog(snap.events, lastEventCount);
+        if (snap.state === 'ready') {
+          setStatus(`✅ Ready: ${snap.result.filename} (${(snap.result.size/1024).toFixed(1)} KB)`, 'success');
+          // Trigger browser download
+          const a = document.createElement('a');
+          a.href = '/file/' + jid;
+          document.body.appendChild(a); a.click(); a.remove();
+          done = true;
+          break;
+        }
+        if (snap.state === 'error') {
+          setStatus('❌ ' + (snap.error || 'failed'), 'error');
+          done = true;
+          break;
+        }
+      }
+      btnEl.disabled = false;
+      currentJob = null;
+    }
+
+    btnEl.addEventListener('click', async () => {
       const url = urlEl.value.trim();
       const format = fmtEl.value;
-
-      logEl.innerHTML = '';
       clearStatus();
-      hideProgress();
+      clearLog();
+      stagesEl.innerHTML = '';
+      stagesEl.style.display = 'none';
+      logWrap.style.display = 'none';
 
-      if (!url) {
-        setStatus('Please paste a YouTube URL.', 'error');
-        log('No URL provided.', 'err');
-        return;
-      }
+      if (!url) { setStatus('Paste a URL first.', 'error'); return; }
 
       let cookies = '';
-      try {
-        cookies = await readCookiesFile();
-        if (cookies) log(`Loaded cookies.txt (${cookies.length} bytes)`, 'info');
-      } catch (e) {
-        setStatus(e.message, 'error');
-        log(`Cookies file error: ${e.message}`, 'err');
-        return;
+      const f = cookiesFileEl.files && cookiesFileEl.files[0];
+      if (f) {
+        if (f.size > 256 * 1024) {
+          setStatus('cookies.txt too large.', 'error'); return;
+        }
+        cookies = await f.text();
       }
-
-      const visitorData = readVisitorData();
-      const userAgent = navigator.userAgent;
-
-      log(`Starting download: format=${format}`, 'info');
-      log(`URL: ${url}`, 'step');
-      log(`User-Agent: ${userAgent}`, 'step');
-      if (visitorData) log(`visitorData: ${visitorData.slice(0, 24)}…`, 'step');
-      else log('visitorData: (not available from this origin)', 'warn');
-      log(cookies
-          ? `cookies: ${cookies.length} bytes supplied`
-          : 'cookies: none (using server-side cookies.txt if present)',
-          cookies ? 'ok' : 'step');
 
       btnEl.disabled = true;
-      btnWarm.disabled = true;
-      btnDiagnose.disabled = true;
-      setStatus('Downloading…', 'info', true);
-      showProgress('Contacting server…');
-      setIndeterminate('Contacting server…');
+      setStatus('Starting job…', 'info', true);
 
-      const t0 = performance.now();
+      let jid;
       try {
-        let res;
-        if (cookies) {
-          const fd = new FormData();
-          fd.append('url', url);
-          fd.append('format', format);
-          fd.append('user_agent', userAgent);
-          if (visitorData) fd.append('visitor_data', visitorData);
-          const blob = new Blob([cookies], { type: 'text/plain' });
-          fd.append('cookies', blob, 'cookies.txt');
-          res = await fetch('/download', { method: 'POST', body: fd });
-        } else {
-          res = await fetch('/download', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              url, format,
-              user_agent: userAgent,
-              visitor_data: visitorData,
-            }),
-          });
-        }
-
-        log(`Server responded: HTTP ${res.status} ${res.statusText}`,
-            res.ok ? 'ok' : 'err');
-
-        if (!res.ok) {
-          let errMsg = `HTTP ${res.status}`;
-          const ct = res.headers.get('Content-Type') || '';
-          try {
-            if (ct.includes('application/json')) {
-              const err = await res.json();
-              errMsg = err.message || errMsg;
-            } else {
-              const txt = await res.text();
-              errMsg = (txt && txt.slice(0, 200)) || errMsg;
-            }
-          } catch (_) {}
-          throw new Error(errMsg);
-        }
-
-        const cd = res.headers.get('Content-Disposition') || '';
-        const fnMatch = cd.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
-        const filename = fnMatch ? decodeURIComponent(fnMatch[1])
-                                 : (format === 'audio' ? 'audio.m4a' : 'video.mp4');
-        const total = Number(res.headers.get('Content-Length')) || 0;
-
-        log(`Filename: ${filename}`, 'step');
-        log(`Total size: ${total ? fmtBytes(total) : 'unknown (streaming)'}`, 'step');
-
-        setProgress(0, 'Downloading…');
-
-        if (!res.body || !res.body.getReader) {
-          const blob = await res.blob();
-          triggerDownload(blob, filename);
-          setProgress(100, 'Complete');
-          progressBytes.textContent = fmtBytes(blob.size);
-        } else {
-          const reader = res.body.getReader();
-          const chunks = [];
-          let received = 0;
-          let lastLog = 0;
-
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            chunks.push(value);
-            received += value.length;
-
-            if (total) {
-              const pct = (received / total) * 100;
-              setProgress(pct, `Downloading… ${pct.toFixed(1)}%`);
-              progressBytes.textContent = `${fmtBytes(received)} / ${fmtBytes(total)}`;
-            } else {
-              progressBytes.textContent = fmtBytes(received);
-            }
-
-            const now = performance.now();
-            if (now - lastLog > 500) {
-              log(`Received ${fmtBytes(received)}${total ? ' / ' + fmtBytes(total) : ''}`, 'step');
-              lastLog = now;
-            }
-          }
-
-          const blob = new Blob(chunks, { type: res.headers.get('Content-Type') || 'application/octet-stream' });
-          log(`Download complete: ${fmtBytes(blob.size)}`, 'ok');
-          triggerDownload(blob, filename);
-          setProgress(100, 'Complete');
-          progressBytes.textContent = fmtBytes(blob.size);
-        }
-
-        const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
-        log(`Total time: ${elapsed}s`, 'info');
-        setStatus(`✅ Done: ${filename}`, 'success');
-        log(`Saved as ${filename}`, 'ok');
-
-        setTimeout(hideProgress, 1500);
-      } catch (e) {
-        log(`ERROR: ${e.message}`, 'err');
-        setStatus('❌ ' + e.message, 'error');
-        progressFill.classList.remove('indeterminate');
-        progressFill.style.width = '100%';
-        progressFill.style.background = '#ff5c5c';
-        progressLabel.textContent = 'Failed';
-        progressBytes.textContent = '';
-      } finally {
-        btnEl.disabled = false;
-        btnWarm.disabled = false;
-        btnDiagnose.disabled = false;
-      }
-    }
-
-    btnEl.addEventListener('click', doDownload);
-
-    btnWarm.addEventListener('click', () => {
-      const url = urlEl.value.trim();
-      if (!url) {
-        setStatus('Paste a URL first.', 'error');
-        return;
-      }
-      log('Opening video in new tab. Play for ~5s, then return and click Download.', 'info');
-      window.open(url, '_blank', 'noopener');
-      setStatus('Play the video for ~5s in the new tab, then click Download here.', 'info');
-    });
-
-    btnDiagnose.addEventListener('click', async () => {
-      const url = urlEl.value.trim();
-      if (!url) {
-        setStatus('Paste a URL first.', 'error');
-        return;
-      }
-      diagWrap.style.display = 'block';
-      diagBody.innerHTML = '<em>Probing clients…</em>';
-      btnDiagnose.disabled = true;
-      try {
-        const r = await fetch('/diagnose', {
+        const r = await fetch('/start', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ url }),
+          body: JSON.stringify({
+            url, format,
+            cookies,
+            user_agent: navigator.userAgent,
+          }),
         });
         const j = await r.json();
-        if (!r.ok) {
-          diagBody.innerHTML = `<span class="bad">${escapeHtml(j.message || 'error')}</span>`;
-        } else {
-          const rows = j.results.map(x =>
-            `<tr><td>${escapeHtml(x.client)}</td>` +
-            `<td class="${x.usable ? 'ok' : 'bad'}">${x.usable ? '✓ usable' : '✗ failed'}</td>` +
-            `<td>${x.formats}</td>` +
-            `<td>${escapeHtml(x.reason || '')}</td></tr>`
-          ).join('');
-          const summary = j.summary;
-          diagBody.innerHTML =
-            `<div style="font-size:12px;color:#888;margin-bottom:8px;">` +
-            `cookies used: ${j.cookies_used ? 'yes' : 'no'} · ` +
-            `usable clients: ${summary.usable_clients.length ? summary.usable_clients.join(', ') : 'none'}` +
-            `</div>` +
-            `<table class="diag-table">` +
-            `<thead><tr><th>Client</th><th>Status</th><th>Formats</th><th>Reason</th></tr></thead>` +
-            `<tbody>${rows}</tbody></table>`;
-        }
+        if (!r.ok) throw new Error(j.message || 'start failed');
+        jid = j.job_id;
+        currentJob = jid;
       } catch (e) {
-        diagBody.innerHTML = `<span class="bad">${escapeHtml(e.message)}</span>`;
-      } finally {
-        btnDiagnose.disabled = false;
+        setStatus('❌ ' + e.message, 'error');
+        btnEl.disabled = false;
+        return;
       }
+      pollJob(jid);
     });
 
     btnDeleteCookies.addEventListener('click', async () => {
-      if (!confirm('Remove the server-side cookies.txt?')) return;
+      if (!confirm('Remove server-side cookies.txt?')) return;
       try {
         const r = await fetch('/cookies/delete', { method: 'POST' });
         const j = await r.json();
-        log(`Delete cookies: ${j.removed ? 'removed' : 'not present'}`, 'info');
+        setStatus(j.removed ? 'cookies deleted' : 'no cookies to delete', 'info');
         refreshHealth();
       } catch (e) {
-        log(`Delete cookies failed: ${e.message}`, 'err');
+        setStatus('delete failed: ' + e.message, 'error');
       }
     });
 
-    function triggerDownload(blob, filename) {
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-    }
-
-    urlEl.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') btnEl.click();
-    });
+    urlEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') btnEl.click(); });
   </script>
 </body>
 </html>
