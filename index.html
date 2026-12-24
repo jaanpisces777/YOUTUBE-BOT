@@ -294,4 +294,338 @@
     const ts = () => new Date().toLocaleTimeString([], { hour12: false });
 
     function escapeHtml(s) {
-      return String(s).replace(/[&<>
+      return String(s).replace(/[&<>"']/g, c => ({
+        '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+      }[c]));
+    }
+    function log(msg, cls = 'step') {
+      logWrap.classList.add('show');
+      const line = document.createElement('div');
+      line.className = 'log-line ' + cls;
+      line.innerHTML = `<span class="ts">${ts()}</span>${escapeHtml(msg)}`;
+      logEl.appendChild(line);
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+    function setStatus(msg, type = 'info', spinner = false) {
+      statusEl.className = 'status show ' + type;
+      statusEl.innerHTML = (spinner ? '<span class="spinner"></span>' : '') + escapeHtml(msg);
+    }
+    function clearStatus() {
+      statusEl.className = 'status';
+      statusEl.innerHTML = '';
+    }
+    function setCookieStatus(msg, type = 'ok') {
+      cookieStatusEl.className = 'cookie-status show ' + type;
+      cookieStatusEl.innerHTML = msg;
+    }
+    function showProgress(label = 'Preparing…') {
+      progressWrap.classList.add('show');
+      progressLabel.textContent = label;
+      progressBytes.textContent = '';
+    }
+    function hideProgress() {
+      progressWrap.classList.remove('show');
+      progressFill.classList.remove('indeterminate');
+      progressFill.style.width = '0%';
+      progressFill.style.background = '';
+      progressLabel.textContent = '';
+      progressBytes.textContent = '';
+    }
+    function setProgress(pct, label) {
+      progressFill.classList.remove('indeterminate');
+      progressFill.style.width = Math.max(0, Math.min(100, pct)) + '%';
+      if (label) progressLabel.textContent = label;
+    }
+    function setIndeterminate(label) {
+      progressFill.classList.add('indeterminate');
+      progressFill.style.width = '';
+      if (label) progressLabel.textContent = label;
+    }
+    function fmtBytes(n) {
+      if (!n && n !== 0) return '';
+      const units = ['B','KB','MB','GB'];
+      let i = 0;
+      while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+      return `${n.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+    }
+
+    clearLogBtn.addEventListener('click', () => { logEl.innerHTML = ''; });
+    closeDiag.addEventListener('click', () => { diagWrap.style.display = 'none'; });
+
+    async function refreshHealth() {
+      try {
+        const r = await fetch('/health');
+        const h = await r.json();
+        const bits = [];
+        bits.push(h.local_cookies
+          ? `cookies: ${h.cookie_rows} rows` +
+            (h.cookie_has_sid ? ' · SID✓' : ' · SID✗') +
+            (h.cookie_has_sapisid ? ' · SAPISID✓' : ' · SAPISID✗') +
+            (h.cookie_has_login_info ? ' · LOGIN✓' : ' · LOGIN✗')
+          : 'cookies: none');
+        bits.push(h.js_runtime ? `JS: ${h.js_runtime.split('/').pop()}` : 'JS: none');
+        bits.push(h.ffmpeg ? 'ffmpeg: ✓' : 'ffmpeg: none');
+        const ok = h.local_cookies && h.cookie_has_sid && h.cookie_has_login_info;
+        setCookieStatus(bits.join(' · '), ok ? 'ok' : 'warn');
+      } catch (_) {}
+    }
+
+    refreshHealth();
+
+    function readVisitorData() {
+      try {
+        const m = document.cookie.match(/(?:^|;\s*)VISITOR_INFO1_LIVE=([^;]+)/);
+        if (m) return decodeURIComponent(m[1]);
+      } catch (_) {}
+      return '';
+    }
+
+    async function readCookiesFile() {
+      const f = cookiesFileEl.files && cookiesFileEl.files[0];
+      if (!f) return '';
+      if (f.size > 256 * 1024) {
+        throw new Error('cookies.txt is too large (>256 KB)');
+      }
+      return await f.text();
+    }
+
+    async function doDownload() {
+      const url = urlEl.value.trim();
+      const format = fmtEl.value;
+
+      logEl.innerHTML = '';
+      clearStatus();
+      hideProgress();
+
+      if (!url) {
+        setStatus('Please paste a YouTube URL.', 'error');
+        log('No URL provided.', 'err');
+        return;
+      }
+
+      let cookies = '';
+      try {
+        cookies = await readCookiesFile();
+        if (cookies) log(`Loaded cookies.txt (${cookies.length} bytes)`, 'info');
+      } catch (e) {
+        setStatus(e.message, 'error');
+        log(`Cookies file error: ${e.message}`, 'err');
+        return;
+      }
+
+      const visitorData = readVisitorData();
+      const userAgent = navigator.userAgent;
+
+      log(`Starting download: format=${format}`, 'info');
+      log(`URL: ${url}`, 'step');
+      log(`User-Agent: ${userAgent}`, 'step');
+      if (visitorData) log(`visitorData: ${visitorData.slice(0, 24)}…`, 'step');
+      else log('visitorData: (not available from this origin)', 'warn');
+      log(cookies
+          ? `cookies: ${cookies.length} bytes supplied`
+          : 'cookies: none (using server-side cookies.txt if present)',
+          cookies ? 'ok' : 'step');
+
+      btnEl.disabled = true;
+      btnWarm.disabled = true;
+      btnDiagnose.disabled = true;
+      setStatus('Downloading…', 'info', true);
+      showProgress('Contacting server…');
+      setIndeterminate('Contacting server…');
+
+      const t0 = performance.now();
+      try {
+        let res;
+        if (cookies) {
+          const fd = new FormData();
+          fd.append('url', url);
+          fd.append('format', format);
+          fd.append('user_agent', userAgent);
+          if (visitorData) fd.append('visitor_data', visitorData);
+          const blob = new Blob([cookies], { type: 'text/plain' });
+          fd.append('cookies', blob, 'cookies.txt');
+          res = await fetch('/download', { method: 'POST', body: fd });
+        } else {
+          res = await fetch('/download', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              url, format,
+              user_agent: userAgent,
+              visitor_data: visitorData,
+            }),
+          });
+        }
+
+        log(`Server responded: HTTP ${res.status} ${res.statusText}`,
+            res.ok ? 'ok' : 'err');
+
+        if (!res.ok) {
+          let errMsg = `HTTP ${res.status}`;
+          const ct = res.headers.get('Content-Type') || '';
+          try {
+            if (ct.includes('application/json')) {
+              const err = await res.json();
+              errMsg = err.message || errMsg;
+            } else {
+              const txt = await res.text();
+              errMsg = (txt && txt.slice(0, 200)) || errMsg;
+            }
+          } catch (_) {}
+          throw new Error(errMsg);
+        }
+
+        const cd = res.headers.get('Content-Disposition') || '';
+        const fnMatch = cd.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
+        const filename = fnMatch ? decodeURIComponent(fnMatch[1])
+                                 : (format === 'audio' ? 'audio.m4a' : 'video.mp4');
+        const total = Number(res.headers.get('Content-Length')) || 0;
+
+        log(`Filename: ${filename}`, 'step');
+        log(`Total size: ${total ? fmtBytes(total) : 'unknown (streaming)'}`, 'step');
+
+        setProgress(0, 'Downloading…');
+
+        if (!res.body || !res.body.getReader) {
+          const blob = await res.blob();
+          triggerDownload(blob, filename);
+          setProgress(100, 'Complete');
+          progressBytes.textContent = fmtBytes(blob.size);
+        } else {
+          const reader = res.body.getReader();
+          const chunks = [];
+          let received = 0;
+          let lastLog = 0;
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            chunks.push(value);
+            received += value.length;
+
+            if (total) {
+              const pct = (received / total) * 100;
+              setProgress(pct, `Downloading… ${pct.toFixed(1)}%`);
+              progressBytes.textContent = `${fmtBytes(received)} / ${fmtBytes(total)}`;
+            } else {
+              progressBytes.textContent = fmtBytes(received);
+            }
+
+            const now = performance.now();
+            if (now - lastLog > 500) {
+              log(`Received ${fmtBytes(received)}${total ? ' / ' + fmtBytes(total) : ''}`, 'step');
+              lastLog = now;
+            }
+          }
+
+          const blob = new Blob(chunks, { type: res.headers.get('Content-Type') || 'application/octet-stream' });
+          log(`Download complete: ${fmtBytes(blob.size)}`, 'ok');
+          triggerDownload(blob, filename);
+          setProgress(100, 'Complete');
+          progressBytes.textContent = fmtBytes(blob.size);
+        }
+
+        const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
+        log(`Total time: ${elapsed}s`, 'info');
+        setStatus(`✅ Done: ${filename}`, 'success');
+        log(`Saved as ${filename}`, 'ok');
+
+        setTimeout(hideProgress, 1500);
+      } catch (e) {
+        log(`ERROR: ${e.message}`, 'err');
+        setStatus('❌ ' + e.message, 'error');
+        progressFill.classList.remove('indeterminate');
+        progressFill.style.width = '100%';
+        progressFill.style.background = '#ff5c5c';
+        progressLabel.textContent = 'Failed';
+        progressBytes.textContent = '';
+      } finally {
+        btnEl.disabled = false;
+        btnWarm.disabled = false;
+        btnDiagnose.disabled = false;
+      }
+    }
+
+    btnEl.addEventListener('click', doDownload);
+
+    btnWarm.addEventListener('click', () => {
+      const url = urlEl.value.trim();
+      if (!url) {
+        setStatus('Paste a URL first.', 'error');
+        return;
+      }
+      log('Opening video in new tab. Play for ~5s, then return and click Download.', 'info');
+      window.open(url, '_blank', 'noopener');
+      setStatus('Play the video for ~5s in the new tab, then click Download here.', 'info');
+    });
+
+    btnDiagnose.addEventListener('click', async () => {
+      const url = urlEl.value.trim();
+      if (!url) {
+        setStatus('Paste a URL first.', 'error');
+        return;
+      }
+      diagWrap.style.display = 'block';
+      diagBody.innerHTML = '<em>Probing clients…</em>';
+      btnDiagnose.disabled = true;
+      try {
+        const r = await fetch('/diagnose', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url }),
+        });
+        const j = await r.json();
+        if (!r.ok) {
+          diagBody.innerHTML = `<span class="bad">${escapeHtml(j.message || 'error')}</span>`;
+        } else {
+          const rows = j.results.map(x =>
+            `<tr><td>${escapeHtml(x.client)}</td>` +
+            `<td class="${x.usable ? 'ok' : 'bad'}">${x.usable ? '✓ usable' : '✗ failed'}</td>` +
+            `<td>${x.formats}</td>` +
+            `<td>${escapeHtml(x.reason || '')}</td></tr>`
+          ).join('');
+          const summary = j.summary;
+          diagBody.innerHTML =
+            `<div style="font-size:12px;color:#888;margin-bottom:8px;">` +
+            `cookies used: ${j.cookies_used ? 'yes' : 'no'} · ` +
+            `usable clients: ${summary.usable_clients.length ? summary.usable_clients.join(', ') : 'none'}` +
+            `</div>` +
+            `<table class="diag-table">` +
+            `<thead><tr><th>Client</th><th>Status</th><th>Formats</th><th>Reason</th></tr></thead>` +
+            `<tbody>${rows}</tbody></table>`;
+        }
+      } catch (e) {
+        diagBody.innerHTML = `<span class="bad">${escapeHtml(e.message)}</span>`;
+      } finally {
+        btnDiagnose.disabled = false;
+      }
+    });
+
+    btnDeleteCookies.addEventListener('click', async () => {
+      if (!confirm('Remove the server-side cookies.txt?')) return;
+      try {
+        const r = await fetch('/cookies/delete', { method: 'POST' });
+        const j = await r.json();
+        log(`Delete cookies: ${j.removed ? 'removed' : 'not present'}`, 'info');
+        refreshHealth();
+      } catch (e) {
+        log(`Delete cookies failed: ${e.message}`, 'err');
+      }
+    });
+
+    function triggerDownload(blob, filename) {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }
+
+    urlEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') btnEl.click();
+    });
+  </script>
+</body>
+</html>
