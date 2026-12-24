@@ -29,7 +29,6 @@ logging.basicConfig(
 )
 log = logging.getLogger("ytdl")
 
-# Prefer pytubefix (maintained fork), fall back to pytube
 try:
     from pytubefix import YouTube
     BACKEND = "pytubefix"
@@ -47,12 +46,16 @@ _download_sem = threading.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 DOWNLOAD_TIMEOUT = int(os.environ.get("DOWNLOAD_TIMEOUT", "300"))
 MAX_DOWNLOAD_BYTES = int(os.environ.get("MAX_DOWNLOAD_BYTES", str(2 * 1024**3)))
 
-# Use YouTube PO token where supported (pytubefix >= 7.2). Required for
-# many videos since YouTube's 2024 bot-check rollout.
-USE_PO_TOKEN = os.environ.get("USE_PO_TOKEN", "1") != "0"
-
 # Mux adaptive (video-only) + audio with ffmpeg when no progressive stream.
 MUX_WITH_FFMPEG = os.environ.get("MUX_WITH_FFMPEG", "1") != "0"
+
+# Client order for pytubefix. ANDROID_VR and IOS currently work without a
+# PO token on most videos; WEB frequently 403s on stream download.
+CLIENT_ORDER = [
+    c.strip()
+    for c in os.environ.get("YT_CLIENTS", "ANDROID_VR,IOS,ANDROID,WEB").split(",")
+    if c.strip()
+]
 
 _YT_RE = re.compile(
     r"^(?:https?://)?(?:www\.|m\.)?"
@@ -70,7 +73,6 @@ _MIME_BY_EXT = {
 
 
 def sanitize(name) -> str:
-    """Make a title safe for filenames. Tolerates None / non-str."""
     if not isinstance(name, str):
         return "video"
     keep = "-_.() "
@@ -83,28 +85,32 @@ def _has_ffmpeg() -> bool:
 
 
 def _make_youtube(url: str):
-    """Construct a YouTube object, enabling PO token when supported."""
+    """Return a YouTube object using the first client that resolves metadata."""
     if YouTube is None:
         raise RuntimeError("Neither pytubefix nor pytube is installed")
 
-    attempts = []
-    if USE_PO_TOKEN:
-        attempts.append({"use_po_token": True})
-    attempts.append({})
-
     last_err = None
-    for kwargs in attempts:
+    for client in CLIENT_ORDER:
         try:
-            return YouTube(url, **kwargs)
-        except TypeError as e:
-            # Older pytube/pytubefix doesn't accept the kwarg.
+            yt = YouTube(url, client=client)
+            # Force metadata resolution so we can fall through to the next
+            # client immediately if this one prompts for input / fails.
+            _ = yt.title
+            log.info("client %s OK", client)
+            return yt
+        except EOFError:
+            log.warning("client %s wants interactive PO token; skipping", client)
+            continue
+        except TypeError:
+            # This pytubefix version doesn't accept client= kwarg.
+            log.warning("client kwarg unsupported; falling back to default")
+            return YouTube(url)
+        except Exception as e:
+            log.warning("client %s failed: %s", client, e)
             last_err = e
             continue
-        except Exception as e:
-            last_err = e
-            raise
-    # All attempts failed with TypeError (only possible if kwargs empty also failed)
-    raise last_err or RuntimeError("Could not construct YouTube object")
+
+    raise last_err or RuntimeError("All clients failed to resolve metadata")
 
 
 def _pick_audio_stream(yt):
@@ -186,20 +192,16 @@ def _mux(video_path: Path, audio_path: Path, out_path: Path) -> None:
 
 
 def download_video(url: str, mode: str) -> Path:
-    """Download to a temp file and return its path."""
     yt = _make_youtube(url)
-    log.info("resolved %s -> %r", url, getattr(yt, "title", "<no title>"))
+    log.info("resolved %s -> %r (client=%s)",
+             url, getattr(yt, "title", "<no title>"),
+             getattr(yt, "client", "?"))
 
     tmpdir = Path(tempfile.mkdtemp(prefix="ytdl_"))
     try:
         if mode == "audio":
             stream = _pick_audio_stream(yt)
             if stream is None:
-                try:
-                    available = [(s.itag, s.mime_type, s.type) for s in yt.streams]
-                except Exception:
-                    available = "<error listing>"
-                log.warning("no audio stream; available=%s", available)
                 raise ValueError("No audio stream available")
 
             size = getattr(stream, "filesize", None)
@@ -212,10 +214,30 @@ def download_video(url: str, mode: str) -> Path:
                      stream.itag, ext, getattr(stream, "abr", "?"))
             return _download_stream(stream, tmpdir, filename, DOWNLOAD_TIMEOUT)
 
-        # video mode
         stream, progressive = _pick_video_stream(yt)
         if stream is None:
             raise ValueError("No video stream available")
+
+        # If we can't mux audio, prefer a progressive stream (which has
+        # audio built in) over a high-res silent adaptive one.
+        if not progressive and MUX_WITH_FFMPEG and not _has_ffmpeg():
+            alt = (
+                yt.streams.filter(progressive=True, file_extension="mp4")
+                .order_by("resolution").desc().first()
+            )
+            if alt is not None:
+                log.warning(
+                    "ffmpeg unavailable; switching from adaptive itag=%s (%s) "
+                    "to progressive itag=%s (%s) so the file has audio",
+                    stream.itag, getattr(stream, "resolution", "?"),
+                    alt.itag, getattr(alt, "resolution", "?"),
+                )
+                stream, progressive = alt, True
+            else:
+                log.warning(
+                    "ffmpeg unavailable and no progressive stream; "
+                    "returning video-only file"
+                )
 
         size = getattr(stream, "filesize", None)
         if MAX_DOWNLOAD_BYTES and size and size > MAX_DOWNLOAD_BYTES:
@@ -266,6 +288,12 @@ def index():
     return send_from_directory(Path(__file__).parent, "index.html")
 
 
+@app.route("/sw.js")
+def sw():
+    """No service worker in this app; silence the 404 spam."""
+    return "", 204
+
+
 @app.route("/download", methods=["POST"])
 def download():
     data = request.get_json(silent=True) or {}
@@ -284,7 +312,6 @@ def download():
             {"message": "Too many concurrent downloads, try again shortly"}
         ), 429
 
-    path = None
     try:
         path = download_video(url, mode)
     except ValueError as e:
@@ -293,9 +320,8 @@ def download():
         return jsonify({"message": str(e)}), 504
     except Exception as e:
         log.exception("download failed for %s", url)
-        # Surface the actual exception class + short message to the client
-        # so the browser log isn't just "Download failed".
-        detail = f"{type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''}".strip()
+        first = str(e).splitlines()[0] if str(e) else ""
+        detail = f"{type(e).__name__}: {first}".strip(": ").strip()
         return jsonify({"message": detail or "Download failed"}), 500
     finally:
         _download_sem.release()
@@ -324,7 +350,7 @@ def health():
             "backend": BACKEND,
             "ffmpeg": _has_ffmpeg(),
             "mux_with_ffmpeg": MUX_WITH_FFMPEG,
-            "use_po_token": USE_PO_TOKEN,
+            "clients": CLIENT_ORDER,
             "max_concurrent_downloads": MAX_CONCURRENT_DOWNLOADS,
             "download_timeout": DOWNLOAD_TIMEOUT,
         }
