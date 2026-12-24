@@ -20,23 +20,21 @@ def sanitize(name) -> str:
 
 def _ytdlp_cmd(url, mode, tmpdir, client_list, cookies_file,
                user_agent="", visitor_data="") -> list:
-    if mode == "audio":
-        fmt = "bestaudio/best"
-    else:
-        # Accept: progressive mp4 with both codecs → adaptive with both →
-        # HLS (visionos serves m3u8) → anything.
-        fmt = (
-            "best[ext=mp4][vcodec!=none][acodec!=none]/"
-            "best[vcodec!=none][acodec!=none]/"
-            "best[protocol^=m3u8]/"
-            "best"
-        )
     out_template = str(tmpdir / "%(title).120B [%(id)s].%(ext)s")
 
     cmd = [
         YTDLP, "--no-playlist", "--no-color", "--newline",
         "--retries", "5", "--fragment-retries", "5", "--socket-timeout", "30",
-        "-f", fmt, "-o", out_template,
+    ]
+    if mode == "audio":
+        # Audio-only: request best audio stream explicitly.
+        cmd += ["-f", "bestaudio/best"]
+    # Video mode: no -f — yt-dlp uses its default "best" selector, which
+    # handles mp4, webm, and HLS (m3u8) formats automatically. This is
+    # what makes visionos work, since it returns HLS streams that don't
+    # match an ext=mp4 selector.
+    cmd += [
+        "-o", out_template,
         "--restrict-filenames", "--no-part",
         "--extractor-args", f"youtube:player_client={client_list}",
         url,
