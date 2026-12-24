@@ -86,12 +86,8 @@ def _has_ffmpeg() -> bool:
 def _ytdlp_download(url: str, mode: str, tmpdir: Path) -> Path:
     """Download with yt-dlp into tmpdir. Returns path of the produced file."""
     if mode == "audio":
-        # Best audio-only. Let yt-dlp pick the container; falls back to best.
         fmt = "bestaudio[ext=m4a]/bestaudio/best"
     else:
-        # Permissive: prefer progressive mp4 with both codecs, then any
-        # file with both codecs, then literally anything (covers HLS from
-        # visionos/iOS clients when YouTube only serves m3u8).
         fmt = (
             "best[ext=mp4][vcodec!=none][acodec!=none]/"
             "best[vcodec!=none][acodec!=none]/"
@@ -100,19 +96,32 @@ def _ytdlp_download(url: str, mode: str, tmpdir: Path) -> Path:
 
     out_template = str(tmpdir / "%(title).120B [%(id)s].%(ext)s")
 
+    # Client ordering matters. web_safari and tv are currently the clients
+    # least likely to be SABR-gated. android_vr is a good fallback. visionos
+    # only serves HLS; keep it last.
+    client_list = "web_safari,tv,android_vr,ios,android,web,visionos"
+
     cmd = [
         YTDLP,
         "--no-playlist",
         "--no-color",
         "--newline",
+        "--retries", "5",
+        "--fragment-retries", "5",
+        "--socket-timeout", "30",
         "-f", fmt,
         "-o", out_template,
         "--restrict-filenames",
         "--no-part",
         "--extractor-args",
-        "youtube:player_client=web_safari,ios,android,web,visionos",
+        f"youtube:player_client={client_list}",
         url,
     ]
+
+    cookies_file = Path(__file__).parent / "cookies.txt"
+    if cookies_file.exists():
+        cmd += ["--cookies", str(cookies_file)]
+        log.info("yt-dlp: using cookies.txt")
 
     log.info("yt-dlp: %s", " ".join(cmd))
     try:
@@ -125,7 +134,6 @@ def _ytdlp_download(url: str, mode: str, tmpdir: Path) -> Path:
     except subprocess.TimeoutExpired:
         raise TimeoutError(f"yt-dlp timed out after {DOWNLOAD_TIMEOUT}s")
 
-    # Forward yt-dlp output so failures are diagnosable in the server log.
     for line in (proc.stdout or "").splitlines():
         log.info("yt-dlp> %s", line)
     for line in (proc.stderr or "").splitlines():
@@ -134,6 +142,9 @@ def _ytdlp_download(url: str, mode: str, tmpdir: Path) -> Path:
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout or "").strip().splitlines()
         msg = tail[-1] if tail else f"yt-dlp exited {proc.returncode}"
+        if "Requested format is not available" in msg and "SABR-only" in (proc.stderr or ""):
+            msg = ("YouTube is serving SABR-only streams to this session. "
+                   "Try again later, or provide cookies.txt for authenticated access.")
         raise RuntimeError(f"yt-dlp failed: {msg[:300]}")
 
     produced = sorted(
@@ -305,6 +316,7 @@ def health():
             "ffmpeg": _has_ffmpeg(),
             "max_concurrent_downloads": MAX_CONCURRENT_DOWNLOADS,
             "download_timeout": DOWNLOAD_TIMEOUT,
+            "cookies": (Path(__file__).parent / "cookies.txt").exists(),
         }
     )
 
