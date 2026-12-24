@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Simple YouTube downloader — Flask backend."""
+"""Simple YouTube downloader — Flask backend, yt-dlp first."""
 
+import json
 import logging
 import os
 import re
@@ -8,7 +9,6 @@ import shutil
 import subprocess
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from pathlib import Path
 
 from flask import (
@@ -29,33 +29,28 @@ logging.basicConfig(
 )
 log = logging.getLogger("ytdl")
 
+# Preferred: yt-dlp (maintained, handles PO tokens / cipher / anti-bot).
+YTDLP = shutil.which("yt-dlp")
+# Fallback: pytubefix. Kept only as a last resort.
 try:
     from pytubefix import YouTube
-    BACKEND = "pytubefix"
+    PYTUBEFIX = True
 except ImportError:
-    try:
-        from pytube import YouTube
-        BACKEND = "pytube"
-    except ImportError:
-        YouTube = None
-        BACKEND = None
+    YouTube = None
+    PYTUBEFIX = False
 
-MAX_CONCURRENT_DOWNLOADS = int(os.environ.get("MAX_CONCURRENT_DOWNLOADS", "3"))
+if YTDLP:
+    BACKEND = "yt-dlp"
+elif PYTUBEFIX:
+    BACKEND = "pytubefix"
+else:
+    BACKEND = None
+
+MAX_CONCURRENT_DOWNLOADS = int(os.environ.get("MAX_CONCURRENT_DOWNLOADS", "2"))
 _download_sem = threading.Semaphore(MAX_CONCURRENT_DOWNLOADS)
 
 DOWNLOAD_TIMEOUT = int(os.environ.get("DOWNLOAD_TIMEOUT", "300"))
 MAX_DOWNLOAD_BYTES = int(os.environ.get("MAX_DOWNLOAD_BYTES", str(2 * 1024**3)))
-
-# Mux adaptive (video-only) + audio with ffmpeg when no progressive stream.
-MUX_WITH_FFMPEG = os.environ.get("MUX_WITH_FFMPEG", "1") != "0"
-
-# Client order for pytubefix. ANDROID_VR and IOS currently work without a
-# PO token on most videos; WEB frequently 403s on stream download.
-CLIENT_ORDER = [
-    c.strip()
-    for c in os.environ.get("YT_CLIENTS", "ANDROID_VR,IOS,ANDROID,WEB").split(",")
-    if c.strip()
-]
 
 _YT_RE = re.compile(
     r"^(?:https?://)?(?:www\.|m\.)?"
@@ -84,200 +79,156 @@ def _has_ffmpeg() -> bool:
     return shutil.which("ffmpeg") is not None
 
 
-def _make_youtube(url: str):
-    """Return a YouTube object using the first client that resolves metadata."""
-    if YouTube is None:
-        raise RuntimeError("Neither pytubefix nor pytube is installed")
+# --------------------------------------------------------------------------
+# yt-dlp path
+# --------------------------------------------------------------------------
 
+def _ytdlp_download(url: str, mode: str, tmpdir: Path) -> Path:
+    """Download with yt-dlp into tmpdir. Returns path of the produced file."""
+    if mode == "audio":
+        # Best audio-only, prefer m4a. Without ffmpeg yt-dlp cannot transcode
+        # to mp3, so we request the raw audio container.
+        fmt = "bestaudio[ext=m4a]/bestaudio"
+        extra = []
+    else:
+        # Prefer a progressive mp4 (video+audio) so we don't need ffmpeg.
+        # Falls back to bestvideo+bestaudio which yt-dlp will mux if ffmpeg
+        # is present; otherwise it picks the best single-file format.
+        fmt = "best[ext=mp4][acodec!=none][vcodec!=none]/best"
+        extra = []
+
+    out_template = str(tmpdir / "%(title).120B [%(id)s].%(ext)s")
+
+    cmd = [
+        YTDLP,
+        "--no-playlist",
+        "--no-warnings",
+        "--no-color",
+        "--newline",
+        "-f", fmt,
+        "-o", out_template,
+        "--restrict-filenames",
+        "--no-part",
+        url,
+    ] + extra
+
+    log.info("yt-dlp: %s", " ".join(cmd))
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=DOWNLOAD_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        raise TimeoutError(f"yt-dlp timed out after {DOWNLOAD_TIMEOUT}s")
+
+    # Forward yt-dlp stderr to our log so failures are diagnosable.
+    for line in (proc.stdout or "").splitlines():
+        log.info("yt-dlp> %s", line)
+    for line in (proc.stderr or "").splitlines():
+        log.warning("yt-dlp! %s", line)
+
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        msg = tail[-1] if tail else f"yt-dlp exited {proc.returncode}"
+        raise RuntimeError(f"yt-dlp failed: {msg[:300]}")
+
+    # Find the produced file — yt-dlp writes one file per format, but with
+    # our -f string it's always a single file (no separate audio/video).
+    produced = sorted(
+        (p for p in tmpdir.iterdir() if p.is_file()),
+        key=lambda p: p.stat().st_size,
+        reverse=True,
+    )
+    if not produced:
+        raise RuntimeError("yt-dlp produced no file")
+
+    path = produced[0]
+    if MAX_DOWNLOAD_BYTES and path.stat().st_size > MAX_DOWNLOAD_BYTES:
+        raise ValueError(f"File too large ({path.stat().st_size} bytes > limit)")
+    return path
+
+
+# --------------------------------------------------------------------------
+# pytubefix fallback (only used if yt-dlp is not installed)
+# --------------------------------------------------------------------------
+
+CLIENT_ORDER = [
+    c.strip()
+    for c in os.environ.get("YT_CLIENTS", "ANDROID_VR,IOS,ANDROID,WEB").split(",")
+    if c.strip()
+]
+
+
+def _make_youtube(url: str):
+    if YouTube is None:
+        raise RuntimeError("Neither yt-dlp nor pytubefix is available")
     last_err = None
     for client in CLIENT_ORDER:
         try:
             yt = YouTube(url, client=client)
-            # Force metadata resolution so we can fall through to the next
-            # client immediately if this one prompts for input / fails.
             _ = yt.title
-            log.info("client %s OK", client)
+            log.info("pytubefix client %s OK", client)
             return yt
         except EOFError:
             log.warning("client %s wants interactive PO token; skipping", client)
             continue
         except TypeError:
-            # This pytubefix version doesn't accept client= kwarg.
-            log.warning("client kwarg unsupported; falling back to default")
             return YouTube(url)
         except Exception as e:
             log.warning("client %s failed: %s", client, e)
             last_err = e
             continue
+    raise last_err or RuntimeError("All pytubefix clients failed")
 
-    raise last_err or RuntimeError("All clients failed to resolve metadata")
 
-
-def _pick_audio_stream(yt):
-    stream = (
-        yt.streams.filter(only_audio=True, file_extension="mp4")
-        .order_by("abr").desc().first()
-    )
-    if stream is None:
-        stream = yt.streams.filter(only_audio=True).order_by("abr").desc().first()
+def _pick_stream(yt, mode: str):
+    if mode == "audio":
+        stream = (
+            yt.streams.filter(only_audio=True, file_extension="mp4")
+            .order_by("abr").desc().first()
+        ) or yt.streams.filter(only_audio=True).order_by("abr").desc().first()
+        if stream is None:
+            raise ValueError("No audio stream available")
+    else:
+        stream = (
+            yt.streams.filter(progressive=True, file_extension="mp4")
+            .order_by("resolution").desc().first()
+        )
+        if stream is None:
+            raise ValueError("No progressive video stream available "
+                             "(adaptive requires ffmpeg muxing; install yt-dlp instead)")
     return stream
 
 
-def _pick_video_stream(yt):
-    """Return (stream, is_progressive)."""
-    stream = (
-        yt.streams.filter(progressive=True, file_extension="mp4")
-        .order_by("resolution").desc().first()
-    )
-    if stream is not None:
-        return stream, True
-
-    stream = (
-        yt.streams.filter(adaptive=True, only_video=True)
-        .order_by("resolution").desc().first()
-    )
-    if stream is not None:
-        return stream, False
-
-    stream = yt.streams.filter(only_video=True).order_by("resolution").desc().first()
-    if stream is not None:
-        return stream, False
-
-    try:
-        available = [(s.itag, s.mime_type, s.resolution, s.type) for s in yt.streams]
-    except Exception:
-        available = "<error listing streams>"
-    log.warning("no video stream for %r; available=%s",
-                getattr(yt, "watch_url", "?"), available)
-    return None, False
-
-
-def _ext_for(stream, default: str) -> str:
-    ext = (getattr(stream, "subtype", "") or "").lower()
-    if ext:
-        return ext
-    mime = (getattr(stream, "mime_type", "") or "").split("/")
-    return mime[-1] if len(mime) == 2 else default
-
-
-def _download_stream(stream, tmpdir: Path, filename: str, timeout: int) -> Path:
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        fut = pool.submit(stream.download, output_path=str(tmpdir), filename=filename)
-        try:
-            fut.result(timeout=timeout)
-        except FutureTimeout:
-            raise TimeoutError(f"Download timed out after {timeout}s") from None
+def _pytubefix_download(url: str, mode: str, tmpdir: Path) -> Path:
+    yt = _make_youtube(url)
+    log.info("resolved %s -> %r", url, getattr(yt, "title", "<no title>"))
+    stream = _pick_stream(yt, mode)
+    ext = (stream.subtype or "").lower() or ("m4a" if mode == "audio" else "mp4")
+    filename = f"{sanitize(yt.title)}.{ext}"
+    log.info("pytubefix: itag=%s ext=%s res=%s",
+             stream.itag, ext, getattr(stream, "resolution", "?"))
+    stream.download(output_path=str(tmpdir), filename=filename)
     path = tmpdir / filename
     if not path.exists():
-        raise RuntimeError("Download completed but file is missing")
+        raise RuntimeError("pytubefix produced no file")
     return path
 
 
-def _mux(video_path: Path, audio_path: Path, out_path: Path) -> None:
-    cmd = [
-        "ffmpeg", "-y", "-loglevel", "error",
-        "-i", str(video_path),
-        "-i", str(audio_path),
-        "-c", "copy",
-        "-map", "0:v:0",
-        "-map", "1:a:0",
-        str(out_path),
-    ]
-    log.info("muxing with ffmpeg: %s", " ".join(cmd))
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-    if result.returncode != 0:
-        raise RuntimeError(f"ffmpeg failed: {result.stderr.strip()[:300]}")
-    if not out_path.exists() or out_path.stat().st_size == 0:
-        raise RuntimeError("ffmpeg produced no output")
-
+# --------------------------------------------------------------------------
+# Unified download
+# --------------------------------------------------------------------------
 
 def download_video(url: str, mode: str) -> Path:
-    yt = _make_youtube(url)
-    log.info("resolved %s -> %r (client=%s)",
-             url, getattr(yt, "title", "<no title>"),
-             getattr(yt, "client", "?"))
-
     tmpdir = Path(tempfile.mkdtemp(prefix="ytdl_"))
     try:
-        if mode == "audio":
-            stream = _pick_audio_stream(yt)
-            if stream is None:
-                raise ValueError("No audio stream available")
-
-            size = getattr(stream, "filesize", None)
-            if MAX_DOWNLOAD_BYTES and size and size > MAX_DOWNLOAD_BYTES:
-                raise ValueError(f"Stream too large ({size} bytes > limit)")
-
-            ext = _ext_for(stream, "m4a")
-            filename = f"{sanitize(yt.title)}.{ext}"
-            log.info("audio: itag=%s ext=%s abr=%s",
-                     stream.itag, ext, getattr(stream, "abr", "?"))
-            return _download_stream(stream, tmpdir, filename, DOWNLOAD_TIMEOUT)
-
-        stream, progressive = _pick_video_stream(yt)
-        if stream is None:
-            raise ValueError("No video stream available")
-
-        # If we can't mux audio, prefer a progressive stream (which has
-        # audio built in) over a high-res silent adaptive one.
-        if not progressive and MUX_WITH_FFMPEG and not _has_ffmpeg():
-            alt = (
-                yt.streams.filter(progressive=True, file_extension="mp4")
-                .order_by("resolution").desc().first()
-            )
-            if alt is not None:
-                log.warning(
-                    "ffmpeg unavailable; switching from adaptive itag=%s (%s) "
-                    "to progressive itag=%s (%s) so the file has audio",
-                    stream.itag, getattr(stream, "resolution", "?"),
-                    alt.itag, getattr(alt, "resolution", "?"),
-                )
-                stream, progressive = alt, True
-            else:
-                log.warning(
-                    "ffmpeg unavailable and no progressive stream; "
-                    "returning video-only file"
-                )
-
-        size = getattr(stream, "filesize", None)
-        if MAX_DOWNLOAD_BYTES and size and size > MAX_DOWNLOAD_BYTES:
-            raise ValueError(f"Stream too large ({size} bytes > limit)")
-
-        ext = _ext_for(stream, "mp4")
-        filename = f"{sanitize(yt.title)}.{ext}"
-        log.info("video: itag=%s ext=%s res=%s progressive=%s",
-                 stream.itag, ext, getattr(stream, "resolution", "?"), progressive)
-
-        video_path = _download_stream(stream, tmpdir, filename, DOWNLOAD_TIMEOUT)
-
-        if progressive:
-            return video_path
-
-        if not MUX_WITH_FFMPEG:
-            log.warning("adaptive stream downloaded without audio (muxing disabled)")
-            return video_path
-        if not _has_ffmpeg():
-            log.warning("ffmpeg not on PATH; returning video-only file")
-            return video_path
-
-        audio_stream = _pick_audio_stream(yt)
-        if audio_stream is None:
-            log.warning("no audio stream to mux; returning video-only file")
-            return video_path
-
-        audio_ext = _ext_for(audio_stream, "m4a")
-        audio_path = _download_stream(
-            audio_stream, tmpdir, f"audio.{audio_ext}", DOWNLOAD_TIMEOUT
-        )
-        muxed_path = tmpdir / f"{sanitize(yt.title)}.mp4"
-        _mux(video_path, audio_path, muxed_path)
-        for p in (video_path, audio_path):
-            try:
-                p.unlink()
-            except OSError:
-                pass
-        return muxed_path
-
+        if YTDLP:
+            return _ytdlp_download(url, mode, tmpdir)
+        if PYTUBEFIX:
+            return _pytubefix_download(url, mode, tmpdir)
+        raise RuntimeError("No downloader available (install yt-dlp)")
     except Exception:
         shutil.rmtree(tmpdir, ignore_errors=True)
         raise
@@ -290,7 +241,6 @@ def index():
 
 @app.route("/sw.js")
 def sw():
-    """No service worker in this app; silence the 404 spam."""
     return "", 204
 
 
@@ -348,9 +298,9 @@ def health():
         {
             "status": "ok",
             "backend": BACKEND,
+            "yt_dlp": YTDLP or False,
+            "pytubefix": PYTUBEFIX,
             "ffmpeg": _has_ffmpeg(),
-            "mux_with_ffmpeg": MUX_WITH_FFMPEG,
-            "clients": CLIENT_ORDER,
             "max_concurrent_downloads": MAX_CONCURRENT_DOWNLOADS,
             "download_timeout": DOWNLOAD_TIMEOUT,
         }
