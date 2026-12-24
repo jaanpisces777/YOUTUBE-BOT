@@ -79,6 +79,15 @@ def _has_ffmpeg() -> bool:
     return shutil.which("ffmpeg") is not None
 
 
+def _js_runtime() -> str:
+    """Return which JS runtime yt-dlp can use, if any."""
+    for name in ("node", "nodejs", "qjs", "quickjs", "deno", "bun"):
+        path = shutil.which(name)
+        if path:
+            return path
+    return ""
+
+
 # --------------------------------------------------------------------------
 # yt-dlp path
 # --------------------------------------------------------------------------
@@ -96,10 +105,16 @@ def _ytdlp_download(url: str, mode: str, tmpdir: Path) -> Path:
 
     out_template = str(tmpdir / "%(title).120B [%(id)s].%(ext)s")
 
-    # Client ordering matters. web_safari and tv are currently the clients
-    # least likely to be SABR-gated. android_vr is a good fallback. visionos
-    # only serves HLS; keep it last.
-    client_list = "web_safari,tv,android_vr,ios,android,web,visionos"
+    # Client selection. Current state of YouTube's anti-download measures
+    # (as of late 2026, observed from this device):
+    #   - tv:         DRM experiment → all formats DRM-protected, unusable
+    #   - android_vr: requires GVS PO token → 403 without it
+    #   - ios:        SABR-only experiment → no stream URLs
+    #   - web_safari: usually returns usable progressive/adaptive formats
+    #   - web:        works when JS runtime can solve n-sig
+    #   - android:    sometimes works, sometimes SABR-gated
+    #   - visionos:   HLS-only fallback
+    client_list = "web_safari,web,android,visionos"
 
     cmd = [
         YTDLP,
@@ -136,15 +151,26 @@ def _ytdlp_download(url: str, mode: str, tmpdir: Path) -> Path:
 
     for line in (proc.stdout or "").splitlines():
         log.info("yt-dlp> %s", line)
-    for line in (proc.stderr or "").splitlines():
+    stderr_text = proc.stderr or ""
+    for line in stderr_text.splitlines():
         log.warning("yt-dlp! %s", line)
 
     if proc.returncode != 0:
         tail = (proc.stderr or proc.stdout or "").strip().splitlines()
         msg = tail[-1] if tail else f"yt-dlp exited {proc.returncode}"
-        if "Requested format is not available" in msg and "SABR-only" in (proc.stderr or ""):
+        # Add actionable hints for the known failure modes
+        if "SABR-only" in stderr_text:
             msg = ("YouTube is serving SABR-only streams to this session. "
-                   "Try again later, or provide cookies.txt for authenticated access.")
+                   "Add cookies.txt for authenticated access, or retry later.")
+        elif "n challenge solving failed" in stderr_text:
+            msg = ("yt-dlp needs a JavaScript runtime to solve the n-sig "
+                   "challenge. Install node (or quickjs) and restart.")
+        elif "GVS PO Token" in stderr_text and "cookies" not in " ".join(cmd):
+            msg = ("YouTube requires a PO token for this client. "
+                   "Add cookies.txt for authenticated access.")
+        elif "DRM protected" in stderr_text:
+            msg = ("YouTube is serving DRM-protected formats to this client. "
+                   "Add cookies.txt, or retry later.")
         raise RuntimeError(f"yt-dlp failed: {msg[:300]}")
 
     produced = sorted(
@@ -314,9 +340,10 @@ def health():
             "yt_dlp": YTDLP or False,
             "pytubefix": PYTUBEFIX,
             "ffmpeg": _has_ffmpeg(),
+            "js_runtime": _js_runtime() or False,
+            "cookies": (Path(__file__).parent / "cookies.txt").exists(),
             "max_concurrent_downloads": MAX_CONCURRENT_DOWNLOADS,
             "download_timeout": DOWNLOAD_TIMEOUT,
-            "cookies": (Path(__file__).parent / "cookies.txt").exists(),
         }
     )
 
