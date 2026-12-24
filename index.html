@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>YouTube Downloader</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0f0f0f;
+      color: #f1f1f1;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .card {
+      background: #1c1c1c;
+      border: 1px solid #2a2a2a;
+      border-radius: 12px;
+      padding: 32px;
+      width: 100%;
+      max-width: 600px;
+      box-shadow: 0 8px 32px rgba(0,0,0,0.4);
+    }
+    h1 {
+      font-size: 22px;
+      margin-bottom: 8px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    p.sub {
+      color: #888;
+      font-size: 14px;
+      margin-bottom: 24px;
+    }
+    input, select {
+      width: 100%;
+      padding: 12px 14px;
+      background: #0f0f0f;
+      border: 1px solid #333;
+      border-radius: 8px;
+      color: #f1f1f1;
+      font-size: 14px;
+      margin-bottom: 12px;
+      outline: none;
+      transition: border-color .15s;
+    }
+    input:focus, select:focus { border-color: #ff0033; }
+    button {
+      width: 100%;
+      padding: 12px;
+      background: #ff0033;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background .15s;
+    }
+    button:hover:not(:disabled) { background: #cc0029; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+
+    /* Progress bar */
+    .progress-wrap {
+      margin-top: 16px;
+      display: none;
+    }
+    .progress-wrap.show { display: block; }
+    .progress-track {
+      height: 8px;
+      background: #2a2a2a;
+      border-radius: 99px;
+      overflow: hidden;
+      position: relative;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #ff0033, #ff5c7a);
+      border-radius: 99px;
+      transition: width .2s ease;
+    }
+    .progress-fill.indeterminate {
+      width: 35%;
+      animation: slide 1.2s ease-in-out infinite;
+    }
+    @keyframes slide {
+      0%   { transform: translateX(-100%); }
+      100% { transform: translateX(300%); }
+    }
+    .progress-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: #888;
+      margin-top: 6px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Log panel */
+    .log-wrap {
+      margin-top: 16px;
+      background: #0a0a0a;
+      border: 1px solid #2a2a2a;
+      border-radius: 8px;
+      overflow: hidden;
+      display: none;
+    }
+    .log-wrap.show { display: block; }
+    .log-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 12px;
+      background: #141414;
+      border-bottom: 1px solid #2a2a2a;
+      font-size: 12px;
+      color: #888;
+    }
+    .log-header button {
+      width: auto;
+      padding: 4px 10px;
+      font-size: 11px;
+      background: #2a2a2a;
+      font-weight: 500;
+    }
+    .log-header button:hover { background: #3a3a3a; }
+    .log {
+      max-height: 220px;
+      overflow-y: auto;
+      padding: 8px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      line-height: 1.6;
+      color: #bbb;
+    }
+    .log-line { white-space: pre-wrap; word-break: break-word; }
+    .log-line .ts { color: #555; margin-right: 6px; }
+    .log-line.info  { color: #7cc4ff; }
+    .log-line.step  { color: #ccc; }
+    .log-line.ok    { color: #8cff8c; }
+    .log-line.warn  { color: #ffcc66; }
+    .log-line.err   { color: #ff8c8c; }
+
+    .status {
+      margin-top: 16px;
+      padding: 12px;
+      border-radius: 8px;
+      font-size: 14px;
+      display: none;
+    }
+    .status.show { display: block; }
+    .status.info { background: #1a2a3a; color: #7cc4ff; }
+    .status.error { background: #3a1a1a; color: #ff8c8c; }
+    .status.success { background: #1a3a1a; color: #8cff8c; }
+    .spinner {
+      display: inline-block;
+      width: 14px; height: 14px;
+      border: 2px solid #fff3;
+      border-top-color: #fff;
+      border-radius: 50%;
+      animation: spin .8s linear infinite;
+      margin-right: 8px;
+      vertical-align: middle;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>🎬 YouTube Downloader</h1>
+    <p class="sub">Paste a YouTube URL, pick a format, hit download.</p>
+
+    <input id="url" type="url" placeholder="https://youtube.com/watch?v=..." />
+
+    <select id="format">
+      <option value="video">📹 Video (best quality)</option>
+      <option value="audio">🎵 Audio only</option>
+    </select>
+
+    <button id="btn">Download</button>
+
+    <!-- Progress bar -->
+    <div id="progressWrap" class="progress-wrap">
+      <div class="progress-track">
+        <div id="progressFill" class="progress-fill"></div>
+      </div>
+      <div class="progress-meta">
+        <span id="progressLabel">Preparing…</span>
+        <span id="progressBytes"></span>
+      </div>
+    </div>
+
+    <!-- Log panel -->
+    <div id="logWrap" class="log-wrap">
+      <div class="log-header">
+        <span>Activity log</span>
+        <button id="clearLog" type="button">Clear</button>
+      </div>
+      <div id="log" class="log"></div>
+    </div>
+
+    <div id="status" class="status"></div>
+  </div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const urlEl = $('url');
+    const fmtEl = $('format');
+    const btnEl = $('btn');
+    const statusEl = $('status');
+    const progressWrap = $('progressWrap');
+    const progressFill = $('progressFill');
+    const progressLabel = $('progressLabel');
+    const progressBytes = $('progressBytes');
+    const logWrap = $('logWrap');
+    const logEl = $('log');
+    const clearLogBtn = $('clearLog');
+
+    const startedAt = () => new Date().toLocaleTimeString([], { hour12: false });
+
+    function log(msg, cls = 'step') {
+      logWrap.classList.add('show');
+      const line = document.createElement('div');
+      line.className = 'log-line ' + cls;
+      line.innerHTML = `<span class="ts">${startedAt()}</span>${escapeHtml(msg)}`;
+      logEl.appendChild(line);
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, c => ({
+        '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
+      }[c]));
+    }
+
+    function setStatus(msg, type = 'info', spinner = false) {
+      statusEl.className = 'status show ' + type;
+      statusEl.innerHTML = (spinner ? '<span class="spinner"></span>' : '') + escapeHtml(msg);
+    }
+
+    function clearStatus() {
+      statusEl.className = 'status';
+      statusEl.innerHTML = '';
+    }
+
+    function showProgress(label = 'Preparing…') {
+      progressWrap.classList.add('show');
+      progressLabel.textContent = label;
+      progressBytes.textContent = '';
+    }
+
+    function hideProgress() {
+      progressWrap.classList.remove('show');
+      progressFill.classList.remove('indeterminate');
+      progressFill.style.width = '0%';
+      progressLabel.textContent = '';
+      progressBytes.textContent = '';
+    }
+
+    function setProgress(pct, label) {
+      progressFill.classList.remove('indeterminate');
+      progressFill.style.width = Math.max(0, Math.min(100, pct)) + '%';
+      if (label) progressLabel.textContent = label;
+    }
+
+    function setIndeterminate(label) {
+      progressFill.classList.add('indeterminate');
+      progressFill.style.width = '';
+      if (label) progressLabel.textContent = label;
+    }
+
+    function fmtBytes(n) {
+      if (!n && n !== 0) return '';
+      const units = ['B','KB','MB','GB'];
+      let i = 0;
+      while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+      return `${n.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+    }
+
+    clearLogBtn.addEventListener('click', () => {
+      logEl.innerHTML = '';
+    });
+
+    btnEl.addEventListener('click', async () => {
+      const url = urlEl.value.trim();
+      const format = fmtEl.value;
+
+      // Reset UI
+      logEl.innerHTML = '';
+      clearStatus();
+      hideProgress();
+
+      if (!url) {
+        setStatus('Please paste a YouTube URL.', 'error');
+        log('No URL provided.', 'err');
+        return;
+      }
+
+      log(`Starting download: format=${format}`, 'info');
+      log(`URL: ${url}`, 'step');
+
+      btnEl.disabled = true;
+      setStatus('Downloading…', 'info', true);
+      showProgress('Contacting server…');
+      setIndeterminate('Contacting server…');
+
+      const t0 = performance.now();
+      try {
+        const res = await fetch('/download', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url, format })
+        });
+
+        log(`Server responded: HTTP ${res.status} ${res.statusText}`, res.ok ? 'ok' : 'err');
+
+        if (!res.ok) {
+          let errMsg = 'Download failed';
+          try {
+            const err = await res.json();
+            errMsg = err.message || errMsg;
+          } catch (_) {
+            try { errMsg = await res.text() || errMsg; } catch (_) {}
+          }
+          throw new Error(errMsg);
+        }
+
+        // Parse Content-Disposition for filename + size header if present
+        const cd = res.headers.get('Content-Disposition') || '';
+        const fnMatch = cd.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
+        const filename = fnMatch ? decodeURIComponent(fnMatch[1]) : (format === 'audio' ? 'audio.m4a' : 'video.mp4');
+        const total = Number(res.headers.get('Content-Length')) || 0;
+
+        log(`Filename: ${filename}`, 'step');
+        if (total) log(`Total size: ${fmtBytes(total)}`, 'step');
+        else log('Total size: unknown (streaming)', 'step');
+
+        setProgress(0, 'Downloading…');
+
+        // Stream the response body so we can show real progress.
+        if (!res.body || !res.body.getReader) {
+          // Fallback for browsers without ReadableStream
+          const blob = await res.blob();
+          triggerDownload(blob, filename);
+          setProgress(100, 'Complete');
+          progressBytes.textContent = fmtBytes(blob.size);
+          log(`Downloaded ${fmtBytes(blob.size)} (no streaming support; blob)`, 'ok');
+        } else {
+          const reader = res.body.getReader();
+          const chunks = [];
+          let received = 0;
+          let lastLog = 0;
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            chunks.push(value);
+            received += value.length;
+
+            if (total) {
+              const pct = (received / total) * 100;
+              setProgress(pct, `Downloading… ${pct.toFixed(1)}%`);
+              progressBytes.textContent = `${fmtBytes(received)} / ${fmtBytes(total)}`;
+            } else {
+              progressBytes.textContent = fmtBytes(received);
+            }
+
+            // Throttle log spam: one line per 500ms or per MB
+            const now = performance.now();
+            if (now - lastLog > 500) {
+              log(`Received ${fmtBytes(received)}${total ? ' / ' + fmtBytes(total) : ''}`, 'step');
+              lastLog = now;
+            }
+          }
+
+          const blob = new Blob(chunks, { type: res.headers.get('Content-Type') || 'application/octet-stream' });
+          log(`Download complete: ${fmtBytes(blob.size)}`, 'ok');
+          triggerDownload(blob, filename);
+          setProgress(100, 'Complete');
+          progressBytes.textContent = fmtBytes(blob.size);
+        }
+
+        const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
+        log(`Total time: ${elapsed}s`, 'info');
+        setStatus(`✅ Done: ${filename}`, 'success');
+        log(`Saved as ${filename}`, 'ok');
+
+        // Auto-hide progress bar after success
+        setTimeout(hideProgress, 1500);
+      } catch (e) {
+        log(`ERROR: ${e.message}`, 'err');
+        setStatus('❌ ' + e.message, 'error');
+        setIndeterminate('Failed');
+        progressFill.style.width = '100%';
+        progressFill.style.background = '#ff5c5c';
+        // leave progress visible so user can see it failed
+      } finally {
+        btnEl.disabled = false;
+      }
+    });
+
+    function triggerDownload(blob, filename) {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      // Revoke after a tick so download starts
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }
+
+    // Enter key triggers download
+    urlEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') btnEl.click();
+    });
+  </script>
+</body>
+</html>
