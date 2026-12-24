@@ -28,6 +28,9 @@ def probe_client(url: str, client: str, cookies_file=None) -> dict:
     usable = False
     reason = "ok"
 
+    # Warnings take precedence over format presence: if yt-dlp says the
+    # formats will 403 / are DRM / are SABR-only, mark not usable even if
+    # the format list printed.
     if "sabr" in low:
         reason = "SABR-only"
     elif "drm" in low:
