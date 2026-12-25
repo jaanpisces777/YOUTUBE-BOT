@@ -1,3 +1,4 @@
+# app.py
 import os, json, time, uuid, threading, logging, subprocess, secrets
 from pathlib import Path
 
@@ -192,6 +193,9 @@ def diagnostics():
         "cookies_present": cookies.present(),
         "cookies_valid": cookies.valid(),
         "services": servers.all_services(),
+        "modules": registry.names(),
+        "api_key": API_KEY,
+        "api_key_file": str(APIKEY_FILE),
     })
 
 @app.route("/cookies/upload", methods=["POST"])
