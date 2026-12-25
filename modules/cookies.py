@@ -1,92 +1,43 @@
-import os
-import re
-from pathlib import Path
+import os, logging
+log = logging.getLogger("cookies")
 
-from .config import BASE_DIR, MAX_COOKIE_BYTES
+COOKIES_PATH = os.environ.get("YTDLP_COOKIES", "/srv/yy/cookies.txt")
 
-_ALLOWED_COOKIE_DOMAINS = (
-    "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
-    "google.com", "accounts.google.com", "googleapis.com",
-)
+def path():
+    return COOKIES_PATH
 
-COOKIES_PATH = BASE_DIR / "cookies.txt"
+def present():
+    return os.path.isfile(COOKIES_PATH)
 
-
-def parse_netscape(text: str):
-    """Return (header_ok, allowed_rows). Raises ValueError on malformed input."""
-    if not text:
-        raise ValueError("empty cookies")
-    if len(text.encode("utf-8")) > MAX_COOKIE_BYTES:
-        raise ValueError(f"cookies too large (>{MAX_COOKIE_BYTES} bytes)")
-
-    lines = text.splitlines()
-    header_ok = any(
-        l.startswith("# Netscape HTTP Cookie File") or
-        l.startswith("# HTTP Cookie File")
-        for l in lines[:8]
-    )
-    data = [l for l in lines
-            if l and not l.startswith("#") and l.count("\t") >= 6]
-    if not data:
-        raise ValueError("no cookie rows found (expected tab-separated Netscape rows)")
-
-    rows = []
-    for l in data:
-        parts = l.split("\t")
-        if len(parts) < 7:
-            continue
-        domain = parts[0].lstrip(".").lower()
-        if any(domain == d or domain.endswith("." + d)
-               for d in _ALLOWED_COOKIE_DOMAINS):
-            rows.append(l)
-    if not rows:
-        raise ValueError("no youtube/google cookies found in file")
-    return header_ok, rows
-
-
-def write_cookies(text: str, dest: Path = COOKIES_PATH) -> int:
-    _h, rows = parse_netscape(text)
-    out = (
-        "# Netscape HTTP Cookie File\n"
-        "# Written by yt-dlp downloader\n"
-        "# https://curl.se/docs/http-cookies.html\n\n"
-        + "\n".join(rows) + "\n"
-    )
-    tmp = dest.with_suffix(dest.suffix + ".tmp")
-    tmp.write_text(out, encoding="utf-8")
+def valid():
+    if not present():
+        return False
     try:
-        tmp.chmod(0o600)
+        with open(COOKIES_PATH, "r", errors="ignore") as f:
+            return f.readline().strip().startswith("# Netscape HTTP Cookie File")
     except OSError:
-        pass
-    tmp.replace(dest)
-    return len(rows)
+        return False
 
-
-def delete_cookies(dest: Path = COOKIES_PATH) -> bool:
-    if dest.exists():
-        try:
-            dest.unlink()
-            return True
-        except OSError:
-            pass
-    return False
-
-
-def inspect() -> dict:
-    if not COOKIES_PATH.exists():
-        return {"exists": False, "rows": 0,
-                "has_sid": False, "has_sapisid": False, "has_login_info": False}
+def size_bytes():
     try:
-        text = COOKIES_PATH.read_text(encoding="utf-8")
-        _h, rows = parse_netscape(text)
-    except Exception as e:
-        return {"exists": True, "rows": 0, "error": str(e),
-                "has_sid": False, "has_sapisid": False, "has_login_info": False}
-    joined = "\n".join(rows)
-    return {
-        "exists": True,
-        "rows": len(rows),
-        "has_sid": bool(re.search(r"\tSID\t", joined)),
-        "has_sapisid": bool(re.search(r"\tSAPISID\t", joined)),
-        "has_login_info": bool(re.search(r"\tLOGIN_INFO\t", joined)),
-    }
+        return os.path.getsize(COOKIES_PATH)
+    except OSError:
+        return 0
+
+def status():
+    return {"present": present(), "valid": valid(),
+            "path": COOKIES_PATH, "size_bytes": size_bytes()}
+
+def save_upload(file_storage):
+    if not file_storage:
+        raise ValueError("no file")
+    tmp = COOKIES_PATH + ".tmp"
+    file_storage.save(tmp)
+    os.replace(tmp, COOKIES_PATH)
+    return status()
+
+def delete():
+    try:
+        os.remove(COOKIES_PATH); return True
+    except OSError:
+        return False
