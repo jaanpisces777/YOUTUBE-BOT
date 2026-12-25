@@ -86,7 +86,6 @@
       <div class="row"><span class="k">Uptime</span><span id="uptime">—</span></div>
       <div class="row"><span class="k">Free RAM</span><span id="ram">—</span></div>
       <div class="row"><span class="k">Free disk</span><span id="disk">—</span></div>
-      <div class="row"><span class="k">Battery</span><span id="batt">—</span></div>
       <div class="row"><span class="k">Cookies</span><span id="cookies">—</span></div>
     </div>
     <h2 style="margin-top:8px">Recent errors</h2>
@@ -97,149 +96,226 @@
 <script>
 const $ = s => document.querySelector(s);
 const rowsEl = $("#rows"), emptyEl = $("#empty");
-const jobs = new Map();      // id -> {id,url,name,status,progress,speed,eta,size,error}
+const jobs = new Map();
 let pollTimer = null;
+let pending = new Set();   // ids being added; show immediately
 
 function fmtBytes(n){
-  if(!n && n!==0) return "—";
-  const u=["B","KB","MB","GB"]; let i=0; n=Number(n);
-  while(n>=1024 && i<u.length-1){n/=1024;i++}
-  return n.toFixed(i?1:0)+" "+u[i];
+  if(n == null || isNaN(n)) return "—";
+  n = Number(n);
+  const u = ["B","KB","MB","GB"]; let i = 0;
+  while(n >= 1024 && i < u.length-1){ n /= 1024; i++; }
+  return n.toFixed(i ? 1 : 0) + " " + u[i];
 }
 function fmtEta(s){
-  if(s==null||isNaN(s)) return "—";
-  s=Math.max(0,Math.round(s));
-  if(s<60) return s+"s";
-  const m=Math.floor(s/60), r=s%60;
-  return m+"m "+String(r).padStart(2,"0")+"s";
+  if(s == null || isNaN(s)) return "—";
+  s = Math.max(0, Math.round(s));
+  if(s < 60) return s + "s";
+  const m = Math.floor(s/60), r = s % 60;
+  return m + "m " + String(r).padStart(2,"0") + "s";
 }
 function fmtSpeed(bps){
-  if(!bps||bps<=0) return "—";
-  return fmtBytes(bps)+"/s";
+  if(!bps || bps <= 0) return "—";
+  return fmtBytes(bps) + "/s";
+}
+function escapeHtml(s){
+  return String(s).replace(/[&<>"']/g, c => ({
+    "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
+  }[c]));
 }
 
 function render(){
-  const list=[...jobs.values()].sort((a,b)=>b.id.localeCompare(a.id));
+  const list = [...jobs.values()].sort((a,b) =>
+    (b.created||0) - (a.created||0) || String(b.id).localeCompare(String(a.id))
+  );
   emptyEl.style.display = list.length ? "none" : "block";
-  rowsEl.innerHTML = list.map((j,i)=>{
-    const cls = j.status==="running"?"run":j.status==="done"?"done":j.status==="error"?"err":"queued";
-    const pct = Math.max(0,Math.min(100,Number(j.progress)||0));
+
+  rowsEl.innerHTML = list.map((j, i) => {
+    const st = (j.status || "queued").toLowerCase();
+    const cls = st === "running" ? "run"
+              : st === "done"    ? "done"
+              : st === "error"   ? "err" : "queued";
+    const pct = Math.max(0, Math.min(100, Number(j.progress) || 0));
     const name = j.name || j.url || "(pending)";
-    return `<tr>
+    const canPause = st === "running";
+    return `<tr data-id="${escapeHtml(j.id)}">
       <td>${i+1}</td>
-      <td class="name" title="${escapeAttr(name)}">${escapeHtml(name)}</td>
+      <td class="name" title="${escapeHtml(name)}">${escapeHtml(name)}</td>
       <td>${fmtBytes(j.size)}</td>
-      <td><div class="bar"><i style="width:${pct}%"></i><span>${pct.toFixed(0)}%</span></div></td>
+      <td>
+        <div class="bar" data-bar="${escapeHtml(j.id)}">
+          <i style="width:${pct}%"></i>
+          <span>${pct.toFixed(0)}%</span>
+        </div>
+      </td>
       <td>${fmtSpeed(j.speed)}</td>
       <td>${fmtEta(j.eta)}</td>
-      <td><span class="st ${cls}">${escapeHtml(j.status||"queued")}</span>
-        ${j.error?`<div class="errmsg" title="${escapeAttr(j.error)}">${escapeHtml(j.error)}</div>`:""}</td>
-      <td><button class="ghost" onclick="removeJob('${escapeAttr(j.id)}')">✕</button></td>
+      <td>
+        <span class="st ${cls}">${escapeHtml(st)}</span>
+        ${j.error ? `<div class="errmsg" title="${escapeHtml(j.error)}">${escapeHtml(j.error)}</div>` : ""}
+      </td>
+      <td>
+        ${canPause ? `<button class="ghost" onclick="pauseJob('${escapeHtml(j.id)}')" title="Pause">⏸</button>` : ""}
+        <button class="ghost" onclick="removeJob('${escapeHtml(j.id)}')" title="Remove">✕</button>
+      </td>
     </tr>`;
   }).join("");
 }
-function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
-function escapeAttr(s){return escapeHtml(s);}
+
+// Fast-path bar update without re-rendering the whole table on every poll.
+function updateBars(updates){
+  for (const [id, d] of Object.entries(updates)) {
+    const bar = document.querySelector(`[data-bar="${CSS.escape(id)}"]`);
+    if (!bar) continue;
+    const pct = Math.max(0, Math.min(100, Number(d.progress) || 0));
+    const fill = bar.querySelector("i");
+    const lbl  = bar.querySelector("span");
+    if (fill) fill.style.width = pct + "%";
+    if (lbl)  lbl.textContent  = pct.toFixed(0) + "%";
+  }
+}
 
 async function api(path, opts){
   const r = await fetch(path, opts);
-  if(!r.ok) throw new Error(`${path} → ${r.status}`);
-  const ct = r.headers.get("content-type")||"";
+  if(!r.ok){
+    const txt = await r.text().catch(()=> "");
+    throw new Error(`${path} → ${r.status}${txt ? ": " + txt.slice(0,120) : ""}`);
+  }
+  const ct = r.headers.get("content-type") || "";
   return ct.includes("json") ? r.json() : r.text();
-}
-
-async function addJob(url){
-  if(!url.trim()) return;
-  try{
-    const j = await api("/download", {method:"POST",
-      headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({url:url.trim()})});
-    if(j && j.id) jobs.set(j.id, normalize(j, url.trim()));
-    else if(j && j.job_id) jobs.set(j.job_id, normalize({id:j.job_id}, url.trim()));
-    render(); startPolling();
-  }catch(e){ alert("Failed to add: "+e.message); }
 }
 
 function normalize(j, url){
   return {
     id: String(j.id ?? j.job_id ?? crypto.randomUUID()),
-    url: j.url || url,
+    url: j.url || url || "",
     name: j.name || j.filename || j.title || "",
-    status: j.status || (j.running?"running":j.error?"error":"queued"),
-    progress: j.progress ?? j.percent ?? (j.running?0:null) ?? 0,
+    status: (j.status || (j.running ? "running" : j.error ? "error" : "queued")).toLowerCase(),
+    progress: j.progress ?? j.percent ?? 0,
     speed: j.speed ?? j.speed_bps ?? 0,
     eta: j.eta ?? j.eta_seconds ?? null,
     size: j.size ?? j.total_bytes ?? j.filesize ?? null,
     error: j.error || null,
+    created: j.created || 0,
   };
 }
 
+async function addJob(url){
+  url = (url || "").trim();
+  if(!url) return;
+  try{
+    const j = await api("/download", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({url})
+    });
+    const id = j.id ?? j.job_id;
+    if(!id) throw new Error("server returned no id");
+    jobs.set(String(id), normalize({...j, id}, url));
+    render();
+    startPolling();
+  } catch(e){
+    alert("Failed to add: " + e.message);
+  }
+}
+
+async function pauseJob(id){
+  try { await api("/pause/" + encodeURIComponent(id), {method:"POST"}); }
+  catch(e){ console.warn(e); }
+}
+async function resumeJob(id){
+  try { await api("/resume/" + encodeURIComponent(id), {method:"POST"}); }
+  catch(e){ console.warn(e); }
+}
 function removeJob(id){
-  jobs.delete(id); render();
-  fetch("/cancel/"+encodeURIComponent(id), {method:"POST"}).catch(()=>{});
+  jobs.delete(id);
+  render();
+  fetch("/cancel/" + encodeURIComponent(id), {method:"POST"}).catch(()=>{});
 }
 
 async function pollOnce(){
-  const ids=[...jobs.keys()];
+  const ids = [...jobs.keys()];
   if(!ids.length){ stopPolling(); return; }
-  await Promise.all(ids.map(async id=>{
+
+  const updates = {};
+  let changed = false;
+
+  await Promise.all(ids.map(async id => {
     try{
-      const s = await api("/status/"+encodeURIComponent(id));
+      const s = await api("/status/" + encodeURIComponent(id));
       if(s && typeof s === "object"){
-        const merged = {...jobs.get(id), ...normalize(s, jobs.get(id)?.url||"")};
+        const old = jobs.get(id) || {};
+        const merged = {...old, ...normalize(s, old.url || "")};
+        if(merged.progress !== old.progress || merged.speed !== old.speed ||
+           merged.eta !== old.eta || merged.status !== old.status ||
+           merged.name !== old.name || merged.error !== old.error ||
+           merged.size !== old.size){
+          changed = true;
+        }
         jobs.set(id, merged);
-        if(merged.status==="error" && merged.error) pushError(merged);
+        updates[id] = merged;
       }
-    }catch(e){ /* keep last known state */ }
+    } catch(e){
+      // job may have been purged on server; mark error once
+      const old = jobs.get(id);
+      if(old && old.status !== "error"){
+        jobs.set(id, {...old, status: "error", error: "status 404"});
+        changed = true;
+      }
+    }
   }));
-  render();
+
+  updateBars(updates);
+  if(changed) render();
 }
 
-function startPolling(){ if(pollTimer) return; pollTimer=setInterval(pollOnce, 1000); pollOnce(); }
-function stopPolling(){ if(pollTimer){clearInterval(pollTimer); pollTimer=null;} }
-
-const recentErrors=[];
-function pushError(j){
-  if(recentErrors.find(e=>e.id===j.id)) return;
-  recentErrors.unshift({id:j.id, msg:j.error, name:j.name||j.url});
-  recentErrors.length=Math.min(recentErrors.length,8);
-  $("#errors").innerHTML = recentErrors.length ? recentErrors.map(e=>
-    `<div class="row"><span class="k" title="${escapeAttr(e.name)}">${escapeHtml((e.name||"").slice(0,22))}</span>
-     <span class="errmsg" title="${escapeAttr(e.msg)}">${escapeHtml(e.msg)}</span></div>`).join("")
-    : `<div class="empty">None</div>`;
+function startPolling(){
+  if(pollTimer) return;
+  pollTimer = setInterval(pollOnce, 800);  // 800ms — faster than yt-dlp line rate
+  pollOnce();
+}
+function stopPolling(){
+  if(pollTimer){ clearInterval(pollTimer); pollTimer = null; }
 }
 
 async function refreshServer(){
   try{
     const s = await api("/diagnostics");
-    if(s && typeof s==="object"){
-      $("#srv").textContent = s.server_running?"running":"stopped";
-      $("#uptime").textContent = s.uptime||"—";
-      $("#ram").textContent = s.ram_free_mb? s.ram_free_mb+" MB":"—";
-      $("#disk").textContent = s.disk_free_mb? s.disk_free_mb+" MB":"—";
-      $("#batt").textContent = s.battery!=null? s.battery+"%":"—";
-      $("#cookies").textContent = s.cookies_present? "present":"missing";
-      $("#conn").textContent="connected"; $("#conn").className="badge ok";
-    }
-  }catch(e){
-    $("#conn").textContent="offline"; $("#conn").className="badge err";
+    $("#srv").textContent     = s.server_running ? "running" : "stopped";
+    $("#uptime").textContent  = s.uptime || "—";
+    $("#ram").textContent     = s.ram_free_mb != null ? s.ram_free_mb + " MB" : "—";
+    $("#disk").textContent    = s.disk_free_mb != null ? s.disk_free_mb + " MB" : "—";
+    $("#cookies").textContent = s.cookies_present
+      ? (s.cookies_valid ? "present ✓" : "present (invalid)")
+      : "missing";
+    $("#conn").textContent = "connected";
+    $("#conn").className   = "badge ok";
+  } catch(e){
+    $("#conn").textContent = "offline";
+    $("#conn").className   = "badge err";
   }
 }
 
-// --- wire up ---
-$("#add").addEventListener("click", ()=>{ addJob($("#url").value); $("#url").value=""; });
-$("#url").addEventListener("keydown", e=>{ if(e.key==="Enter"){ addJob($("#url").value); $("#url").value=""; }});
-$("#refresh").addEventListener("click", ()=>{ pollOnce(); refreshServer(); });
+// wiring
+$("#add").addEventListener("click", () => {
+  addJob($("#url").value); $("#url").value = "";
+});
+$("#url").addEventListener("keydown", e => {
+  if(e.key === "Enter"){ addJob($("#url").value); $("#url").value = ""; }
+});
+$("#refresh").addEventListener("click", () => { pollOnce(); refreshServer(); });
 
-// initial load: pull server diagnostics + any existing jobs if endpoint exists
 refreshServer();
 setInterval(refreshServer, 10000);
-(async ()=>{
+
+(async () => {
   try{
     const list = await api("/jobs");
-    if(Array.isArray(list)) list.forEach(j=>jobs.set(String(j.id), normalize(j, j.url||"")));
+    if(Array.isArray(list)){
+      list.forEach(j => jobs.set(String(j.id), normalize(j, j.url || "")));
+    }
     if(jobs.size){ render(); startPolling(); }
-  }catch(e){ /* /jobs may not exist — fine */ }
+  } catch(e){ /* /jobs optional */ }
 })();
 </script>
 </body>
