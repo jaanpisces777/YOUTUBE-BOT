@@ -1,149 +1,81 @@
-import re
-import shutil
+# modules/downloader.py  (patch the _run_ytdlp function and its caller)
+
+import os
 import subprocess
-import tempfile
-from pathlib import Path
+import logging
 
-from .config import (
-    BASE_DIR, DOWNLOAD_CLIENTS, DOWNLOAD_TIMEOUT, MAX_DOWNLOAD_BYTES,
-    MIME_BY_EXT, UA_OK_RE, YTDLP,
-)
+log = logging.getLogger("ytdl")
 
-
-def sanitize(name) -> str:
-    if not isinstance(name, str):
-        return "video"
-    keep = "-_.() "
-    cleaned = "".join(c for c in name if c.isalnum() or c in keep).strip()
-    return cleaned[:120] or "video"
+# Tune for a low-RAM device (992 MB free, 1 GB storage free)
+YTDLP_TIMEOUT = 300  # keep your existing value if different
+YTDLP_SOCKET_TIMEOUT = 30
+YTDLP_RETRIES = 3
+YTDLP_FRAGMENT_RETRIES = 3
+# Single-file format avoids ffmpeg merge on a RAM-starved phone.
+# Drop the height cap or switch to "bv*+ba/b" if you need higher quality and have ffmpeg + RAM.
+YTDLP_FORMAT = "b[height<=720]/bv*[height<=720]+ba/b"
 
 
-def _ytdlp_cmd(url, mode, tmpdir, client_list, cookies_file,
-               user_agent="", visitor_data="") -> list:
-    out_template = str(tmpdir / "%(title).120B [%(id)s].%(ext)s")
+def _run_ytdlp(url, outdir, timeout=YTDLP_TIMEOUT):
+    """
+    Run yt-dlp with fast-fail network options and a capped format.
+    Returns (ok: bool, info: str).
+    """
+    outtmpl = os.path.join(outdir, "%(title).120s-%(id)s.%(ext)s")
 
     cmd = [
-        YTDLP, "--no-playlist", "--no-color", "--newline",
-        "--retries", "5", "--fragment-retries", "5", "--socket-timeout", "30",
-    ]
-    if mode == "audio":
-        cmd += ["-f", "bestaudio/best"]
-    # Video mode: no -f — yt-dlp's default "best" selector picks mp4, webm
-    # or HLS (m3u8) formats automatically. This is what makes visionos work.
-    cmd += [
-        "-o", out_template,
-        "--restrict-filenames", "--no-part",
-        "--extractor-args", f"youtube:player_client={client_list}",
+        "yt-dlp",
+        "--no-playlist",
+        "--no-part",
+        "--newline",
+        "--progress",
+        "--socket-timeout", str(YTDLP_SOCKET_TIMEOUT),
+        "--retries", str(YTDLP_RETRIES),
+        "--fragment-retries", str(YTDLP_FRAGMENT_RETRIES),
+        "--no-warnings",
+        "-f", YTDLP_FORMAT,
+        "-o", outtmpl,
         url,
     ]
-    if user_agent and UA_OK_RE.match(user_agent):
-        cmd += ["--user-agent", user_agent]
-    if visitor_data and re.match(r"^[A-Za-z0-9_\-%.=]{10,512}$", visitor_data):
-        cmd += ["--extractor-args", f"youtube:visitor_data={visitor_data}"]
-    if cookies_file:
-        cmd += ["--cookies", str(cookies_file)]
-    return cmd
 
+    log.info("yt-dlp cmd: %s", " ".join(cmd))
 
-def _interpret_failure(stderr: str, returncode: int) -> str:
-    tail = stderr.strip().splitlines()
-    msg = tail[-1] if tail else f"yt-dlp exited {returncode}"
-    low = stderr.lower()
-    if "sabr-only" in low:
-        return ("YouTube is serving SABR-only streams. "
-                "Add cookies.txt to unlock higher-quality formats.")
-    if "n challenge" in low:
-        return ("yt-dlp needs a JavaScript runtime (node/quickjs) to solve "
-                "the n-sig challenge. Install node on the server: "
-                "pkg install nodejs  (or apt-get install -y nodejs)")
-    if "gvs po token" in low or "po token" in low:
-        return ("YouTube requires a PO token for this client. "
-                "Add cookies.txt (UI upload or browser extension) to authenticate.")
-    if "drm" in low:
-        return "YouTube is serving DRM-protected formats to this client."
-    if "403" in msg and "forbidden" in low:
-        return ("Download 403 Forbidden — YouTube CDN rejected the stream URL. "
-                "Add cookies.txt to authenticate, or try another client.")
-    return msg[:300]
-
-
-def _run_ytdlp(cmd, timeout, on_log):
-    if on_log:
-        on_log(f"yt-dlp: {' '.join(cmd)}")
+    proc = None
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise TimeoutError(f"yt-dlp timed out after {timeout}s")
-
-    for line in (proc.stdout or "").splitlines():
-        if on_log:
-            on_log(f"yt-dlp> {line}")
-    stderr = proc.stderr or ""
-    for line in stderr.splitlines():
-        if on_log:
-            on_log(f"yt-dlp! {line}")
-
-    return proc, stderr
-
-
-def download_with_ytdlp(url, mode, tmpdir, client_list=None,
-                        cookies_file=None, user_agent="", visitor_data="",
-                        on_log=None):
-    """Run yt-dlp once with the given clients. Returns the produced Path."""
-    clients = client_list or DOWNLOAD_CLIENTS
-    cmd = _ytdlp_cmd(url, mode, tmpdir, ",".join(clients),
-                     cookies_file, user_agent, visitor_data)
-    proc, stderr = _run_ytdlp(cmd, DOWNLOAD_TIMEOUT, on_log)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as e:
+        # THIS is the important part: log what yt-dlp was actually doing.
+        stderr = (e.stderr or "") if isinstance(e.stderr, str) else ""
+        stdout = (e.stdout or "") if isinstance(e.stdout, str) else ""
+        log.error("yt-dlp TIMEOUT after %ss", timeout)
+        log.error("yt-dlp stdout (tail): %s", stdout[-2000:])
+        log.error("yt-dlp stderr (tail): %s", stderr[-2000:])
+        _cleanup_partials(outdir)
+        return False, f"yt-dlp timed out after {timeout}s"
 
     if proc.returncode != 0:
-        low = stderr.lower()
-        has_cookies = bool(cookies_file)
+        log.error("yt-dlp failed rc=%s", proc.returncode)
+        log.error("yt-dlp stderr (tail): %s", (proc.stderr or "")[-2000:])
+        _cleanup_partials(outdir)
+        return False, (proc.stderr or "yt-dlp failed").strip()[-500:]
 
-        if "403" in low and "forbidden" in low and not has_cookies:
-            # This is the most common failure right now. Tell the user
-            # exactly what to do rather than just "403 Forbidden".
-            upload_target = str(BASE_DIR / "cookies.txt")
-            extra = []
-            if not shutil.which("node") and not shutil.which("quickjs"):
-                extra.append("also install node: pkg install nodejs")
-            if not shutil.which("ffmpeg"):
-                extra.append("install ffmpeg for HLS mux: pkg install ffmpeg")
-            hint = ""
-            if extra:
-                hint = " (" + "; ".join(extra) + ")"
-            raise RuntimeError(
-                f"Download 403 Forbidden — YouTube requires authentication. "
-                f"Steps: 1) export cookies.txt from a logged-in YouTube session "
-                f"with the 'Get cookies.txt LOCALLY' browser extension; "
-                f"2) upload it in the UI file picker, or POST to /cookies, "
-                f"or scp it to {upload_target}. "
-                f"After that, retry Download.{hint}"
-            )
-        raise RuntimeError(_interpret_failure(stderr, proc.returncode))
-
-    produced = sorted(
-        (p for p in tmpdir.iterdir()
-         if p.is_file() and p.name != "cookies.txt"),
-        key=lambda p: p.stat().st_size,
-        reverse=True,
-    )
-    if not produced:
-        raise RuntimeError("yt-dlp produced no file")
-
-    path = produced[0]
-    if MAX_DOWNLOAD_BYTES and path.stat().st_size > MAX_DOWNLOAD_BYTES:
-        raise ValueError(f"File too large ({path.stat().st_size} bytes > limit)")
-    return path
+    log.info("yt-dlp ok")
+    return True, (proc.stdout or "").strip()[-500:]
 
 
-def make_tmpdir() -> Path:
-    return Path(tempfile.mkdtemp(prefix="ytdl_"))
-
-
-def cleanup_tmpdir(path: Path):
-    shutil.rmtree(path, ignore_errors=True)
-
-
-def mime_for(path: Path) -> str:
-    return MIME_BY_EXT.get(path.suffix.lower(), "application/octet-stream")
+def _cleanup_partials(outdir):
+    """Remove .part / .ytdl leftovers so the next job starts clean."""
+    try:
+        for name in os.listdir(outdir):
+            if name.endswith((".part", ".ytdl", ".temp")):
+                try:
+                    os.remove(os.path.join(outdir, name))
+                except OSError:
+                    pass
+    except OSError:
+        pass
