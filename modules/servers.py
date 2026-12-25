@@ -1,4 +1,4 @@
-import os, subprocess, logging
+import subprocess, logging
 log = logging.getLogger("servers")
 
 SERVICES = ["sshd", "caddy", "deploy-yy"]
