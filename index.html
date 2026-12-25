@@ -8,7 +8,7 @@
   :root{
     --bg:#1b1f24; --panel:#23282f; --panel2:#2a3038; --line:#353c46;
     --txt:#d7dde5; --dim:#8b95a3; --accent:#3b82f6; --ok:#22c55e;
-    --err:#ef4444; --warn:#f59e0b;
+    --err:#ef4444;
   }
   *{box-sizing:border-box}
   body{margin:0;font:13px/1.4 system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--txt)}
@@ -27,7 +27,6 @@
   button{background:var(--accent);color:#fff;border:0;padding:6px 14px;border-radius:4px;font:inherit;cursor:pointer}
   button:hover{filter:brightness(1.1)}
   button.ghost{background:var(--panel2);color:var(--txt);border:1px solid var(--line)}
-  button:disabled{opacity:.5;cursor:default}
   .tablewrap{flex:1;overflow:auto}
   table{width:100%;border-collapse:collapse;font-size:12px}
   th{position:sticky;top:0;background:var(--panel2);text-align:left;padding:6px 10px;font-weight:600;color:var(--dim);border-bottom:1px solid var(--line);white-space:nowrap}
@@ -48,6 +47,8 @@
   .side .row:last-child{border:0}
   .side .k{color:var(--dim)}
   .empty{padding:24px;text-align:center;color:var(--dim);font-size:12px}
+  .dl{color:var(--accent);text-decoration:none}
+  .dl:hover{text-decoration:underline}
 </style>
 </head>
 <body>
@@ -61,7 +62,7 @@
   <section class="panel">
     <h2>Queue</h2>
     <div class="toolbar">
-      <input type="text" id="url" placeholder="Paste a YouTube / video URL and press Enter">
+      <input type="text" id="url" placeholder="Paste a YouTube / playlist / video URL and press Enter">
       <button id="add">Add URL</button>
       <button class="ghost" id="refresh" title="Refresh">⟳</button>
     </div>
@@ -98,7 +99,6 @@ const $ = s => document.querySelector(s);
 const rowsEl = $("#rows"), emptyEl = $("#empty");
 const jobs = new Map();
 let pollTimer = null;
-let pending = new Set();   // ids being added; show immediately
 
 function fmtBytes(n){
   if(n == null || isNaN(n)) return "—";
@@ -137,10 +137,16 @@ function render(){
               : st === "error"   ? "err" : "queued";
     const pct = Math.max(0, Math.min(100, Number(j.progress) || 0));
     const name = j.name || j.url || "(pending)";
-    const canPause = st === "running";
+    const count = j.count && j.count > 1 ? ` <span class="badge">${j.count} files</span>` : "";
+    const dl = (st === "done" && j.id)
+      ? `<a class="dl" href="/file/${encodeURIComponent(j.id)}" title="Download">⬇</a> `
+      : "";
+    const pauseBtn = st === "running"
+      ? `<button class="ghost" onclick="pauseJob('${escapeHtml(j.id)}')" title="Pause">⏸</button>`
+      : "";
     return `<tr data-id="${escapeHtml(j.id)}">
       <td>${i+1}</td>
-      <td class="name" title="${escapeHtml(name)}">${escapeHtml(name)}</td>
+      <td class="name" title="${escapeHtml(name)}">${escapeHtml(name)}${count}</td>
       <td>${fmtBytes(j.size)}</td>
       <td>
         <div class="bar" data-bar="${escapeHtml(j.id)}">
@@ -155,14 +161,13 @@ function render(){
         ${j.error ? `<div class="errmsg" title="${escapeHtml(j.error)}">${escapeHtml(j.error)}</div>` : ""}
       </td>
       <td>
-        ${canPause ? `<button class="ghost" onclick="pauseJob('${escapeHtml(j.id)}')" title="Pause">⏸</button>` : ""}
+        ${dl}${pauseBtn}
         <button class="ghost" onclick="removeJob('${escapeHtml(j.id)}')" title="Remove">✕</button>
       </td>
     </tr>`;
   }).join("");
 }
 
-// Fast-path bar update without re-rendering the whole table on every poll.
 function updateBars(updates){
   for (const [id, d] of Object.entries(updates)) {
     const bar = document.querySelector(`[data-bar="${CSS.escape(id)}"]`);
@@ -196,6 +201,7 @@ function normalize(j, url){
     eta: j.eta ?? j.eta_seconds ?? null,
     size: j.size ?? j.total_bytes ?? j.filesize ?? null,
     error: j.error || null,
+    count: j.count ?? 0,
     created: j.created || 0,
   };
 }
@@ -223,10 +229,6 @@ async function pauseJob(id){
   try { await api("/pause/" + encodeURIComponent(id), {method:"POST"}); }
   catch(e){ console.warn(e); }
 }
-async function resumeJob(id){
-  try { await api("/resume/" + encodeURIComponent(id), {method:"POST"}); }
-  catch(e){ console.warn(e); }
-}
 function removeJob(id){
   jobs.delete(id);
   render();
@@ -249,14 +251,13 @@ async function pollOnce(){
         if(merged.progress !== old.progress || merged.speed !== old.speed ||
            merged.eta !== old.eta || merged.status !== old.status ||
            merged.name !== old.name || merged.error !== old.error ||
-           merged.size !== old.size){
+           merged.size !== old.size || merged.count !== old.count){
           changed = true;
         }
         jobs.set(id, merged);
         updates[id] = merged;
       }
     } catch(e){
-      // job may have been purged on server; mark error once
       const old = jobs.get(id);
       if(old && old.status !== "error"){
         jobs.set(id, {...old, status: "error", error: "status 404"});
@@ -271,7 +272,7 @@ async function pollOnce(){
 
 function startPolling(){
   if(pollTimer) return;
-  pollTimer = setInterval(pollOnce, 800);  // 800ms — faster than yt-dlp line rate
+  pollTimer = setInterval(pollOnce, 800);
   pollOnce();
 }
 function stopPolling(){
@@ -296,7 +297,6 @@ async function refreshServer(){
   }
 }
 
-// wiring
 $("#add").addEventListener("click", () => {
   addJob($("#url").value); $("#url").value = "";
 });
