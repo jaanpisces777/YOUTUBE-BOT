@@ -1,5 +1,4 @@
-# modules/youtube.py
-import os, re, json, logging, subprocess
+import os, re, json, logging, subprocess, time
 from pathlib import Path
 from . import downloader
 
@@ -19,11 +18,10 @@ def video_id(url):
     return m.group(5) if m else None
 
 def is_playlist(url):
-    return "list=" in (url or "") and "watch?v=" not in (url or "") \
-           or "/playlist?" in (url or "")
+    u = url or ""
+    return "list=" in u and "watch?v=" not in u or "/playlist?" in u
 
 def probe(url, client="visionos", timeout=60):
-    """Return {ok, formats, title, duration, reason} for one URL."""
     cmd = ["yt-dlp", "--no-playlist", "--skip-download", "--dump-json",
            "--extractor-args", f"youtube:player_client={client}", url]
     try:
@@ -46,7 +44,6 @@ def probe(url, client="visionos", timeout=60):
 
 def download_video(url, outdir, client="visionos", job_id=None,
                    progress_cb=None, fmt=None):
-    """Single video. Returns Path."""
     return downloader.download_with_ytdlp(
         url=url, outdir=outdir, client=client,
         job_id=job_id, progress_cb=progress_cb, format=fmt,
@@ -54,7 +51,6 @@ def download_video(url, outdir, client="visionos", job_id=None,
 
 def download_playlist(url, outdir, client="visionos", job_id=None,
                       progress_cb=None, limit=None):
-    """Playlist -> list of Paths. Streams per-item progress."""
     os.makedirs(outdir, exist_ok=True)
     outtmpl = os.path.join(outdir, "%(playlist_index)03d-%(title).100s-%(id)s.%(ext)s")
     cmd = [
@@ -62,7 +58,7 @@ def download_playlist(url, outdir, client="visionos", job_id=None,
         "--socket-timeout", str(downloader.YTDLP_SOCKET_TIMEOUT),
         "--retries", str(downloader.YTDLP_RETRIES),
         "--fragment-retries", str(downloader.YTDLP_FRAGMENT_RETRIES),
-        "--no-warnings", "-f", fmt or downloader.YTDLP_FORMAT, "-o", outtmpl,
+        "--no-warnings", "-f", downloader.YTDLP_FORMAT, "-o", outtmpl,
     ]
     if os.path.isfile(downloader.COOKIES_PATH):
         cmd += ["--cookies", downloader.COOKIES_PATH]
@@ -81,7 +77,7 @@ def download_playlist(url, outdir, client="visionos", job_id=None,
     try:
         for line in proc.stdout:
             line = line.rstrip("\n")
-            if progress_cb and ("[download]" in line or "[download] Destination" in line):
+            if progress_cb and ("[download]" in line):
                 if "Destination:" in line:
                     progress_cb({"item": line.split("Destination:", 1)[1].strip(),
                                  "percent": 0})
@@ -92,7 +88,7 @@ def download_playlist(url, outdir, client="visionos", job_id=None,
                         progress_cb({"percent": pct})
             if job_id:
                 while downloader.is_paused(job_id):
-                    import time; time.sleep(0.25)
+                    time.sleep(0.25)
     finally:
         try: proc.stdout.close()
         except Exception: pass
