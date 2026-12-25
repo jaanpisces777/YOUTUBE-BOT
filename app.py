@@ -1,10 +1,9 @@
-# app.py
-import os, json, time, uuid, threading, logging, subprocess
+import os, json, time, uuid, threading, logging, subprocess, secrets
 from pathlib import Path
 
 from flask import Flask, request, jsonify, send_file, render_template
 
-from modules import downloader, servers, uptime, ram, disk, cookies
+from modules import downloader, servers, uptime, ram, disk, cookies, youtube, registry
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -18,106 +17,111 @@ DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 PROBE_TIMEOUT = 60
 CLIENTS = ["visionos", "web", "ios", "android", "tv"]
 
+# ---- API key ----
+APIKEY_FILE = Path(os.environ.get("YY_APIKEY_FILE", "/srv/yy/apikey.txt"))
+
+def _load_apikey():
+    if not APIKEY_FILE.is_file():
+        key = secrets.token_urlsafe(32)
+        APIKEY_FILE.write_text(key + "\n")
+        try: APIKEY_FILE.chmod(0o600)
+        except OSError: pass
+        log.info("generated API key -> %s", APIKEY_FILE)
+        return key
+    return APIKEY_FILE.read_text().strip().splitlines()[0]
+
+API_KEY = _load_apikey()
+
+def _require_key():
+    k = request.headers.get("X-API-Key") or request.args.get("api_key")
+    if not k or not secrets.compare_digest(k, API_KEY):
+        return jsonify({"error": "unauthorized"}), 401
+    return None
+
+# ---- module registry ----
+registry.register("youtube", {
+    "matches": youtube.is_youtube,
+    "probe": youtube.probe,
+    "download": lambda url, outdir, **kw: (
+        youtube.download_playlist(url, outdir, **kw)
+        if youtube.is_playlist(url)
+        else youtube.download_video(url, outdir, **kw)
+    ),
+})
+
 # ---- job store ----
 JOBS = {}
 JOBS_LOCK = threading.Lock()
-
 
 def _new_job(url):
     jid = uuid.uuid4().hex[:12]
     job = {
         "id": jid, "url": url, "status": "queued", "running": False,
         "progress": 0, "speed": 0, "eta": None, "size": None,
-        "name": None, "path": None, "error": None, "stage": None,
+        "name": None, "path": None, "files": [], "count": 0,
+        "error": None, "stage": None, "module": None,
         "created": time.time(),
     }
     with JOBS_LOCK:
         JOBS[jid] = job
     return job
 
-
 def _update(jid, **kw):
     with JOBS_LOCK:
         if jid in JOBS:
             JOBS[jid].update(kw)
-
 
 def _get(jid):
     with JOBS_LOCK:
         return dict(JOBS.get(jid) or {})
 
 
-# ---- probe ----
-def _probe(url):
-    """Return (usable_clients, formats_count, reason)."""
-    usable, fmt_count, reason = [], 0, "ok"
-    for c in CLIENTS:
-        try:
-            cmd = ["yt-dlp", "--no-playlist", "--skip-download", "--dump-json",
-                   "--extractor-args", f"youtube:player_client={c}", url]
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=PROBE_TIMEOUT)
-            if p.returncode == 0 and p.stdout.strip():
-                info = json.loads(p.stdout.splitlines()[0])
-                fmts = len(info.get("formats") or [])
-                if fmts:
-                    usable.append(c)
-                    fmt_count = max(fmt_count, fmts)
-                    log.info("probe %s: ✓ formats=%d reason=ok", c, fmts)
-                else:
-                    log.info("probe %s: ✗ no formats", c)
-            else:
-                log.info("probe %s: ✗ rc=%s reason=%s", c, p.returncode,
-                         (p.stderr or "").strip()[-200:])
-        except subprocess.TimeoutExpired:
-            log.info("probe %s: ✗ timeout", c)
-        except Exception as e:
-            reason = str(e)
-            log.warning("probe %s error: %s", c, e)
-    return usable, fmt_count, reason
-
-
 # ---- worker ----
 def _process_download(jid, url):
-    _update(jid, status="running", running=True, stage="probing")
+    _update(jid, status="running", running=True, stage="routing")
     try:
-        usable, fmt_count, _ = _probe(url)
-        log.info("usable clients: %s", ",".join(usable) or "(none)")
-        if not usable:
-            raise RuntimeError("no usable clients")
+        name, mod = registry.find(url)
+        if not mod:
+            raise RuntimeError(f"no module matches url: {url}")
+        log.info("job %s -> module=%s", jid, name)
+        _update(jid, module=name, stage=f"probing ({name})")
+
+        probe = mod["probe"](url)
+        if not probe.get("ok"):
+            raise RuntimeError(f"probe failed: {probe.get('reason')}")
+        _update(jid, name=probe.get("title"))
 
         tmpdir = downloader.make_tmpdir()
-        last_err = None
-        produced = None
-        for i, client in enumerate(usable, 1):
-            log.info("attempt %d/%d: client=%s", i, len(usable), client)
-            _update(jid, stage=f"downloading ({client})")
-            try:
-                produced = downloader.download_with_ytdlp(
-                    url=url, outdir=tmpdir, client=client,
-                )
-                log.info("client %s succeeded", client)
-                break
-            except Exception as e:
-                last_err = e
-                log.error("client %s failed: %s", client, e)
+        _update(jid, stage=f"downloading ({name})")
 
-        if produced is None:
-            raise last_err or RuntimeError("all clients failed")
+        def cb(d):
+            upd = {}
+            if d.get("percent") is not None: upd["progress"] = d["percent"]
+            if d.get("speed")   is not None: upd["speed"]    = d["speed"]
+            if d.get("eta")     is not None: upd["eta"]      = d["eta"]
+            if d.get("size")    is not None: upd["size"]     = d["size"]
+            if upd: _update(jid, **upd)
 
-        # produced is a pathlib.Path
-        dest = DOWNLOAD_DIR / produced.name
-        if dest.exists():
-            dest.unlink()
-        produced.replace(dest)
+        result = mod["download"](url, tmpdir, job_id=jid, progress_cb=cb)
 
+        paths = result if isinstance(result, list) else [result]
+        moved = []
+        for p in paths:
+            p = Path(p)
+            dest = DOWNLOAD_DIR / p.name
+            if dest.exists(): dest.unlink()
+            p.replace(dest)
+            moved.append(dest)
+
+        primary = moved[0]
         _update(jid, status="done", running=False, progress=100,
-                name=dest.name, size=dest.stat().st_size, path=str(dest),
-                stage="done")
-        log.info("job %s done: %s (%d bytes)", jid, dest.name, dest.stat().st_size)
+                name=primary.name, size=primary.stat().st_size,
+                path=str(primary), files=[str(m) for m in moved],
+                count=len(moved), stage="done")
+        log.info("job %s done: %d file(s), first=%s", jid, len(moved), primary.name)
     except Exception as e:
         log.error("job %s failed", jid, exc_info=True)
         _update(jid, status="error", running=False, error=str(e), stage="error")
-
 
 def _runner(jid, url):
     try:
@@ -132,7 +136,6 @@ def _runner(jid, url):
 def index():
     return render_template("index.html")
 
-
 @app.route("/download", methods=["POST"])
 def download():
     data = request.get_json(silent=True) or request.form
@@ -144,40 +147,38 @@ def download():
                      name=f"runner-{job['id'][:6]}", daemon=True).start()
     return jsonify({"id": job["id"], "status": "queued"}), 202
 
-
 @app.route("/status/<jid>")
 def status(jid):
     job = _get(jid)
-    if not job:
-        return jsonify({"error": "not found"}), 404
+    if not job: return jsonify({"error": "not found"}), 404
     return jsonify(job)
-
 
 @app.route("/jobs")
 def jobs_list():
     with JOBS_LOCK:
         return jsonify(sorted(JOBS.values(), key=lambda j: j["created"], reverse=True))
 
-
 @app.route("/cancel/<jid>", methods=["POST"])
 def cancel(jid):
-    job = _get(jid)
-    if not job:
-        return jsonify({"error": "not found"}), 404
+    if not _get(jid): return jsonify({"error": "not found"}), 404
     _update(jid, status="error", error="cancelled", running=False)
     return jsonify({"ok": True})
 
+@app.route("/pause/<jid>", methods=["POST"])
+def pause_job(jid):
+    downloader.pause(jid); return jsonify({"ok": True})
+
+@app.route("/resume/<jid>", methods=["POST"])
+def resume_job(jid):
+    downloader.resume(jid); return jsonify({"ok": True})
 
 @app.route("/file/<jid>")
 def file_get(jid):
     job = _get(jid)
-    if not job or not job.get("path"):
-        return jsonify({"error": "not found"}), 404
+    if not job or not job.get("path"): return jsonify({"error": "not found"}), 404
     p = Path(job["path"])
-    if not p.is_file():
-        return jsonify({"error": "file gone"}), 404
+    if not p.is_file(): return jsonify({"error": "file gone"}), 404
     return send_file(str(p), as_attachment=True, download_name=p.name)
-
 
 @app.route("/diagnostics")
 def diagnostics():
@@ -193,21 +194,49 @@ def diagnostics():
         "services": servers.all_services(),
     })
 
-
 @app.route("/cookies/upload", methods=["POST"])
 def upload_cookies():
     f = request.files.get("file")
-    if not f:
-        return jsonify({"error": "no file"}), 400
-    try:
-        return jsonify(cookies.save_upload(f))
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
+    if not f: return jsonify({"error": "no file"}), 400
+    try: return jsonify(cookies.save_upload(f))
+    except Exception as e: return jsonify({"error": str(e)}), 500
 
 @app.route("/cookies")
 def cookies_status():
     return jsonify(cookies.status())
+
+
+# ---- API-key protected ----
+@app.route("/api/download", methods=["POST"])
+def api_download():
+    err = _require_key()
+    if err: return err
+    data = request.get_json(silent=True) or {}
+    url = (data.get("url") or "").strip()
+    if not url: return jsonify({"error": "url required"}), 400
+    job = _new_job(url)
+    threading.Thread(target=_runner, args=(job["id"], url), daemon=True).start()
+    return jsonify({"id": job["id"], "status": "queued",
+                    "status_url": f"/api/status/{job['id']}",
+                    "file_url": f"/api/file/{job['id']}"}), 202
+
+@app.route("/api/status/<jid>")
+def api_status(jid):
+    err = _require_key()
+    if err: return err
+    job = _get(jid)
+    if not job: return jsonify({"error": "not found"}), 404
+    return jsonify(job)
+
+@app.route("/api/file/<jid>")
+def api_file(jid):
+    err = _require_key()
+    if err: return err
+    job = _get(jid)
+    if not job or not job.get("path"): return jsonify({"error": "not found"}), 404
+    p = Path(job["path"])
+    if not p.is_file(): return jsonify({"error": "file gone"}), 404
+    return send_file(str(p), as_attachment=True, download_name=p.name)
 
 
 if __name__ == "__main__":
