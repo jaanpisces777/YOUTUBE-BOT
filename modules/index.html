@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>YouTube Downloader</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; }
+    input, button { padding: .6rem; font-size: 1rem; }
+    #status { margin-top: 1rem; white-space: pre-wrap; }
+    #log { margin-top: 1rem; font-size: .85rem; color: #555; }
+  </style>
+</head>
+<body>
+  <h1>YouTube Downloader</h1>
+  <form id="dl-form">
+    <input id="url" type="url" placeholder="https://youtube.com/watch?v=..." required />
+    <button type="submit">Download</button>
+  </form>
+  <div id="status"></div>
+  <div id="log"></div>
+
+  <script>
+    // ---- CONFIG: change these to match your Python backend ----
+    const API_BASE = "http://localhost:8000";        // or "" if same origin
+    const ENDPOINTS = {
+      start:   "/api/download",   // POST { url } -> { job_id }
+      status:  "/api/jobs/",      // GET  {job_id} -> { state, progress, file }
+      file:    "/api/files/",     // GET  {job_id} -> file bytes
+    };
+    // ----------------------------------------------------------
+
+    const form   = document.getElementById("dl-form");
+    const urlEl  = document.getElementById("url");
+    const status = document.getElementById("status");
+    const log    = document.getElementById("log");
+
+    function say(msg) { status.textContent = msg; }
+    function line(msg) { log.textContent += msg + "\n"; }
+
+    async function pollJob(jobId) {
+      while (true) {
+        const res = await fetch(`${API_BASE}${ENDPOINTS.status}${jobId}`);
+        if (!res.ok) throw new Error(`status ${res.status}`);
+        const data = await res.json();
+
+        if (data.state === "queued")     say("Queued…");
+        else if (data.state === "running") say(`Downloading… ${data.progress ?? 0}%`);
+        else if (data.state === "done") {
+          say("Done. Starting download…");
+          const a = document.createElement("a");
+          a.href = `${API_BASE}${ENDPOINTS.file}${jobId}`;
+          a.download = data.file || "video.mp4";
+          a.click();
+          return;
+        } else if (data.state === "error") {
+          throw new Error(data.error || "backend error");
+        }
+        await new Promise(r => setTimeout(r, 1000));
+      }
+    }
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      log.textContent = "";
+      say("Sending request…");
+      try {
+        const res = await fetch(`${API_BASE}${ENDPOINTS.start}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: urlEl.value.trim() }),
+        });
+        if (!res.ok) throw new Error(`start failed: ${res.status}`);
+        const { job_id } = await res.json();
+        line(`job_id = ${job_id}`);
+        await pollJob(job_id);
+      } catch (err) {
+        say("Error: " + err.message);
+        console.error(err);
+      }
+    });
+  </script>
+</body>
+</html>
