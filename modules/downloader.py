@@ -1,4 +1,3 @@
-# modules/downloader.py
 import os, subprocess, tempfile, logging, threading, time
 from pathlib import Path
 
@@ -20,7 +19,6 @@ _PAUSED = {}
 _PAUSED_LOCK = threading.Lock()
 
 
-# ---- pause / resume ----
 def pause(jid):
     with _PAUSED_LOCK:
         ev = _PAUSED.get(jid) or threading.Event()
@@ -37,7 +35,6 @@ def is_paused(jid):
         return bool(ev and ev.is_set())
 
 
-# ---- helpers ----
 def make_tmpdir(prefix="ytdlp-"):
     base = os.environ.get("YY_TMPDIR") or tempfile.gettempdir()
     os.makedirs(base, exist_ok=True)
@@ -115,15 +112,9 @@ def _parse_eta(s):
     return None
 
 
-# ---- main downloader (streaming) ----
 def download_with_ytdlp(url=None, outdir=None, client=None, tmpdir=None,
                         timeout=YTDLP_TIMEOUT, format=None, job_id=None,
                         progress_cb=None, **kwargs):
-    """
-    Stream yt-dlp progress line-by-line.
-    progress_cb(dict) receives {percent, speed, eta, size} when provided.
-    Returns pathlib.Path to the produced file.
-    """
     if not url:
         raise ValueError("download_with_ytdlp: url is required")
     workdir = tmpdir or outdir or make_tmpdir()
@@ -153,11 +144,9 @@ def download_with_ytdlp(url=None, outdir=None, client=None, tmpdir=None,
                 if progress_cb:
                     try: progress_cb(dict(last))
                     except Exception: pass
-
             if job_id:
                 while is_paused(job_id):
                     time.sleep(0.25)
-
             if deadline and time.time() > deadline:
                 proc.kill()
                 raise RuntimeError(f"yt-dlp timed out after {timeout}s")
@@ -178,9 +167,7 @@ def download_with_ytdlp(url=None, outdir=None, client=None, tmpdir=None,
     return p
 
 
-# ---- Pytube fallback ----
 def download_with_pytubefix(url, outdir, on_progress=None):
-    """Fallback downloader using pytubefix. Returns Path."""
     from pytubefix import YouTube
     from pytubefix.cli import on_progress as _op
     yt = YouTube(url, on_progress_callback=on_progress or _op)
@@ -195,7 +182,6 @@ def download_with_pytubefix(url, outdir, on_progress=None):
     return Path(path)
 
 
-# ---- legacy wrapper ----
 def _run_ytdlp(url, outdir, client=None, timeout=YTDLP_TIMEOUT):
     try:
         return True, str(download_with_ytdlp(url=url, outdir=outdir, client=client, timeout=timeout))
