@@ -1,153 +1,111 @@
-# modules/downloader.py
-import os
-import shutil
-import subprocess
-import tempfile
-import logging
+import os, subprocess, tempfile, logging, threading, time
 from pathlib import Path
 
 log = logging.getLogger("ytdl")
-
-# ---- tunables (low-RAM Android device: ~1 GB free RAM, ~1 GB storage) ----
-YTDLP_TIMEOUT = 300
-YTDLP_SOCKET_TIMEOUT = 30
-YTDLP_RETRIES = 3
-YTDLP_FRAGMENT_RETRIES = 3
-# visionos returns adaptive formats; single-file avoids ffmpeg merge on low RAM.
-YTDLP_FORMAT = "b[height<=720]/bv*[height<=720]+ba/b"
-
-# cookies.txt: override with env YTDLP_COOKIES if needed
-COOKIES_PATH = os.environ.get("YTDLP_COOKIES", "/srv/yy/cookies.txt")
+_PAUSED = {}          # jid -> threading.Event (set = paused)
+_PAUSED_LOCK = threading.Lock()
 
 
-# ---- helpers ----
-def make_tmpdir(prefix="ytdlp-"):
-    """Create a per-job temp dir. Called by app.py."""
-    base = os.environ.get("YY_TMPDIR") or tempfile.gettempdir()
-    os.makedirs(base, exist_ok=True)
-    return tempfile.mkdtemp(prefix=prefix, dir=base)
+def pause(jid):
+    with _PAUSED_LOCK:
+        ev = _PAUSED.get(jid) or threading.Event()
+        ev.set(); _PAUSED[jid] = ev
 
 
-def _cleanup_partials(outdir):
-    """Remove .part / .ytdl / .temp leftovers."""
-    try:
-        for name in os.listdir(outdir):
-            if name.endswith((".part", ".ytdl", ".temp")):
-                try:
-                    os.remove(os.path.join(outdir, name))
-                except OSError:
-                    pass
-    except OSError:
-        pass
+def resume(jid):
+    with _PAUSED_LOCK:
+        ev = _PAUSED.get(jid)
+        if ev: ev.clear()
 
 
-def _build_cmd(url, outdir, client=None, fmt=None):
-    outtmpl = os.path.join(outdir, "%(title).120s-%(id)s.%(ext)s")
-    fmt = fmt or YTDLP_FORMAT
-
-    cmd = [
-        "yt-dlp",
-        "--no-playlist",
-        "--no-part",
-        "--newline",
-        "--progress",
-        "--socket-timeout", str(YTDLP_SOCKET_TIMEOUT),
-        "--retries", str(YTDLP_RETRIES),
-        "--fragment-retries", str(YTDLP_FRAGMENT_RETRIES),
-        "--no-warnings",
-        "-f", fmt,
-        "-o", outtmpl,
-    ]
-
-    # cookies.txt (optional). visionos client may ignore cookies, but web/ios use them.
-    if os.path.isfile(COOKIES_PATH):
-        cmd += ["--cookies", COOKIES_PATH]
-    else:
-        log.warning("cookies.txt not found at %s — running without cookies", COOKIES_PATH)
-
-    # Client selection: if cookies are present, try cookie-friendly clients first.
-    if client:
-        if os.path.isfile(COOKIES_PATH) and client == "visionos":
-            args = "youtube:player_client=web,ios,visionos"
-        else:
-            args = f"youtube:player_client={client}"
-        cmd += ["--extractor-args", args]
-
-    cmd.append(url)
-    return cmd
+def is_paused(jid):
+    with _PAUSED_LOCK:
+        ev = _PAUSED.get(jid)
+        return bool(ev and ev.is_set())
 
 
-def _find_produced(workdir, stdout):
-    """Locate the downloaded file from yt-dlp stdout, else newest file in workdir."""
-    for line in reversed((stdout or "").splitlines()):
-        line = line.strip()
-        if line and os.path.exists(line) and os.path.isfile(line):
-            return line
-    try:
-        files = [
-            os.path.join(workdir, f)
-            for f in os.listdir(workdir)
-            if os.path.isfile(os.path.join(workdir, f))
-            and not f.endswith((".part", ".ytdl", ".temp"))
-        ]
-        if files:
-            return max(files, key=os.path.getmtime)
-    except OSError:
-        pass
-    return None
-
-
-# ---- public API expected by app.py ----
 def download_with_ytdlp(url=None, outdir=None, client=None, tmpdir=None,
-                        timeout=YTDLP_TIMEOUT, format=None, **kwargs):
+                        timeout=YTDLP_TIMEOUT, format=None, job_id=None,
+                        progress_cb=None, **kwargs):
     """
-    Download `url` with yt-dlp and return the produced file as a pathlib.Path
-    (so callers can use .stat(), .name, .suffix, etc.).
-    Tolerant signature: app.py may pass positional or keyword args.
+    Stream yt-dlp progress line-by-line. Calls progress_cb(dict) with
+    {percent, speed, eta, size, name} when provided. Returns Path.
     """
-    log.info("download_with_ytdlp url=%s client=%s kwargs=%s", url, client, kwargs)
-
     if not url:
         raise ValueError("download_with_ytdlp: url is required")
-
-    workdir = tmpdir or outdir
-    if not workdir:
-        workdir = make_tmpdir()
+    workdir = tmpdir or outdir or make_tmpdir()
     os.makedirs(workdir, exist_ok=True)
-
     cmd = _build_cmd(url, workdir, client=client, fmt=format)
     log.info("yt-dlp cmd: %s", " ".join(cmd))
 
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, bufsize=1)
+    last = {"percent": 0, "speed": 0, "eta": None, "size": None, "name": None}
+    deadline = time.time() + timeout if timeout else None
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-    except subprocess.TimeoutExpired as e:
-        stderr = e.stderr if isinstance(e.stderr, str) else ""
-        stdout = e.stdout if isinstance(e.stdout, str) else ""
-        log.error("yt-dlp TIMEOUT after %ss", timeout)
-        log.error("stdout tail: %s", stdout[-2000:])
-        log.error("stderr tail: %s", stderr[-2000:])
-        _cleanup_partials(workdir)
-        raise RuntimeError(f"yt-dlp timed out after {timeout}s")
+        for line in proc.stdout:
+            line = line.rstrip("\n")
+            # yt-dlp --progress lines look like:
+            # [download]  42.3% of 123.45MiB at 1.23MiB/s ETA 00:12
+            if "[download]" in line and "%" in line:
+                parts = line.split()
+                for i, tok in enumerate(parts):
+                    if tok.endswith("%"):
+                        try: last["percent"] = float(tok[:-1])
+                        except ValueError: pass
+                    if tok == "at" and i + 1 < len(parts):
+                        last["speed"] = _parse_size(parts[i+1])
+                    if tok == "ETA" and i + 1 < len(parts):
+                        last["eta"] = _parse_eta(parts[i+1])
+                    if tok == "of" and i + 1 < len(parts):
+                        last["size"] = _parse_size(parts[i+1])
+                if progress_cb:
+                    try: progress_cb(dict(last))
+                    except Exception: pass
 
-    if proc.returncode != 0:
-        log.error("yt-dlp rc=%s stderr tail: %s",
-                  proc.returncode, (proc.stderr or "")[-2000:])
-        _cleanup_partials(workdir)
-        raise RuntimeError((proc.stderr or "yt-dlp failed").strip()[-500:])
+            # pause gate: block reading more output until resumed
+            if job_id:
+                while is_paused(job_id):
+                    time.sleep(0.25)
 
-    path = _find_produced(workdir, proc.stdout)
+            if deadline and time.time() > deadline:
+                proc.kill()
+                raise RuntimeError(f"yt-dlp timed out after {timeout}s")
+    finally:
+        proc.stdout.close()
+        rc = proc.wait()
+
+    if rc != 0:
+        _cleanup_partials(workdir)
+        raise RuntimeError(f"yt-dlp exited rc={rc}")
+
+    path = _find_produced(workdir, "")
     if not path:
         raise RuntimeError("yt-dlp succeeded but produced no file")
-
     p = Path(path)
     log.info("produced: %s (%d bytes)", p, p.stat().st_size)
     return p
 
 
-# Backwards-compat wrapper — returns (ok: bool, info: str)
-def _run_ytdlp(url, outdir, client=None, timeout=YTDLP_TIMEOUT):
+def _parse_size(s):
+    """'123.45MiB' -> bytes (approx)."""
+    s = s.strip().replace(",", "")
+    units = {"B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3,
+             "KB": 1000, "MB": 1000**2, "GB": 1000**3}
+    for u in sorted(units, key=len, reverse=True):
+        if s.endswith(u):
+            try: return float(s[:-len(u)]) * units[u]
+            except ValueError: return 0
+    try: return float(s)
+    except ValueError: return 0
+
+
+def _parse_eta(s):
+    """'00:12' or '12:34:56' -> seconds."""
     try:
-        path = download_with_ytdlp(url=url, outdir=outdir, client=client, timeout=timeout)
-        return True, str(path)
-    except Exception as e:
-        return False, str(e)
+        parts = [int(x) for x in s.split(":")]
+        if len(parts) == 2: return parts[0]*60 + parts[1]
+        if len(parts) == 3: return parts[0]*3600 + parts[1]*60 + parts[2]
+    except Exception:
+        pass
+    return None
